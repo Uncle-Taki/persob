@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -15,6 +14,7 @@ import (
 	"github.com/perso/perso-mind/internal/extraction"
 	"github.com/perso/perso-mind/internal/llm"
 	"github.com/perso/perso-mind/internal/matching"
+	"github.com/perso/perso-mind/internal/policy"
 
 	"github.com/perso/perso-mind/internal/queue"
 	"github.com/perso/perso-mind/internal/storage/mongodb"
@@ -336,10 +336,10 @@ func (p *MessageProcessor) handleSellerAdvertisement(
 			}
 			{
 				for _, interest := range interests {
-					if !interestMatchesOffer(interest, offer) {
+					if !policy.InterestMatchesOffer(interest, offer) {
 						continue
 					}
-					if !interestMatchesOffer(interest, offer) {
+					if !policy.InterestMatchesOffer(interest, offer) {
 						continue
 					}
 					score := 85.0
@@ -412,7 +412,7 @@ func (p *MessageProcessor) handleSellerAdvertisement(
 			}
 			if len(missingFields) > 0 {
 				for _, interest := range assignedInterests {
-					if !interestMatchesOffer(interest, offer) || interest.UserID == uuid.Nil {
+					if !policy.InterestMatchesOffer(interest, offer) || interest.UserID == uuid.Nil {
 						continue
 					}
 					if _, err := p.convManager.InitConversation(ctx, intakeOffer(offer, &interest.UserID), missingFields); err != nil {
@@ -433,25 +433,6 @@ func (p *MessageProcessor) handleSellerAdvertisement(
 	}
 
 	return p.offerRepo.RetireMissing(ctx, sourceMsgID, revision, keys)
-}
-
-func interestMatchesOffer(interest domain.Interest, offer *domain.Offer) bool {
-	if interest.MaxPriceAmount != nil && offer.PriceAmount != nil {
-		price := *offer.PriceAmount
-		if offer.PriceCurrency == domain.CurrencyRial {
-			price /= 10
-		}
-		if price > *interest.MaxPriceAmount {
-			return false
-		}
-	}
-	if interest.MinQuantity != nil && offer.Quantity < *interest.MinQuantity {
-		return false
-	}
-	if interest.PreferredCity != "" && !strings.EqualFold(strings.TrimSpace(interest.PreferredCity), strings.TrimSpace(offer.SellerCity)) {
-		return false
-	}
-	return true
 }
 
 func (p *MessageProcessor) SetSourceRepo(r *postgres.TelegramSourceRepo) { p.sourceRepo = r }
