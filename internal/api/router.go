@@ -101,7 +101,7 @@ func NewRouter(h *Handlers) http.Handler {
 				h.Identity.Session(w, r, h.OutreachEnabled)
 				return
 			}
-			httputil.RespondJSON(w, 200, map[string]any{"user_id": httputil.GetUserIDFromContext(r.Context()), "catalog_domain": "electronics", "workspace_mode": "single_operator", "demo": h.AllowDemoAuth, "outreach_enabled": h.OutreachEnabled})
+			httputil.RespondJSON(w, 200, map[string]any{"user_id": httputil.GetUserIDFromContext(r.Context()), "catalog_domain": "healthcare", "workspace_mode": "shared", "demo": h.AllowDemoAuth, "outreach_enabled": h.OutreachEnabled})
 		})
 		if h.GatewayHandler != nil {
 			r.Mount("/telegram", h.GatewayHandler)
