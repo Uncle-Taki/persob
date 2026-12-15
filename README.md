@@ -6,7 +6,8 @@ Go API, Telegram gateway, Redis worker, extraction/matching and storage for the 
 - `api` serves session-authenticated REST endpoints. `super_admin`, `admin`, and `buyer` are enforced by the backend. `API_TOKEN` is monitoring-only; caller-provided identities/roles are ignored. See [accounts and upgrade](docs/identity.md).
 - `gateway` (also `collector`) owns the sole encrypted Telegram session, source resolver, history scans, inbound reply routing and outbound dispatch. API and worker processes do not open that session.
 - `worker` processes immutable queued snapshots, reclaims pending messages and deduplicates per-item offers/history/matches.
-- `login` is interactive account authorization, without database dependencies. Stop the gateway first.
+- `login-qr` is interactive account authorization via QR code, without database dependencies. Stop the gateway first.
+- `login` is interactive account authorization via phone code, without database dependencies. Stop the gateway first.
 - `migrate` applies ordered embedded migrations with checksums and an advisory lock.
 - `all` runs API, gateway and workers together with shared cancellation. It is convenient locally; Compose uses separate roles.
 

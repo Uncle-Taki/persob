@@ -20,6 +20,7 @@ import (
 	"github.com/perso/perso-mind/internal/identity"
 	"github.com/perso/perso-mind/internal/llm"
 	"github.com/perso/perso-mind/internal/matching"
+	"github.com/perso/perso-mind/internal/proxybridge"
 	"github.com/perso/perso-mind/internal/queue"
 	"github.com/perso/perso-mind/internal/storage/mongodb"
 	"github.com/perso/perso-mind/internal/storage/postgres"
@@ -29,6 +30,24 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "telegram-proxy-relay" {
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer cancel()
+		socket := os.Getenv("TELEGRAM_PROXY_SOCKET")
+		if socket == "" {
+			socket = "/data/proxy/socks.sock"
+		}
+		target := os.Getenv("TELEGRAM_PROXY_TARGET")
+		if target == "" {
+			target = "127.0.0.1:10808"
+		}
+		if err := proxybridge.Run(ctx, socket, target); err != nil {
+			slog.Error("Telegram proxy relay failed", "error", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	cfg, err := config.Load()
 	if err != nil {
 		slog.Error("failed to load configuration", "error", err)
@@ -48,6 +67,13 @@ func main() {
 	if cmd == "login" {
 		if err := telegram.Login(ctx, cfg); err != nil {
 			slog.Error("Telegram login failed", "error", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if cmd == "login-qr" {
+		if err := telegram.LoginQR(ctx, cfg); err != nil {
+			slog.Error("Telegram QR login failed", "error", err)
 			os.Exit(1)
 		}
 		return
@@ -153,10 +179,10 @@ func main() {
 		switch cfg.LLMProvider {
 		case "gemini":
 			slog.Info("initializing gemini llm provider", "model", cfg.GeminiModel)
-			llmProvider = llm.NewGeminiProvider(cfg.GeminiAPIKey, cfg.GeminiModel, cfg.LLMTimeoutSecs, cfg.LLMMaxRetries)
+			llmProvider = llm.NewGeminiProvider(cfg.GeminiAPIKey, cfg.GeminiModel, cfg.LLMTimeoutSecs, cfg.LLMMaxRetries, llm.NetworkOptions{DNSServer: cfg.LLMDNSServer, ForceIPv4: cfg.LLMForceIPv4})
 		case "openai_compatible":
 			slog.Info("initializing openai-compatible llm provider", "base_url", cfg.LLMBaseURL, "model", cfg.LLMModel)
-			llmProvider = llm.NewOpenAICompatibleProvider(cfg.LLMBaseURL, cfg.LLMModel, cfg.LLMAPIKey, cfg.LLMTimeoutSecs, cfg.LLMMaxRetries)
+			llmProvider = llm.NewOpenAICompatibleProvider(cfg.LLMBaseURL, cfg.LLMModel, cfg.LLMAPIKey, cfg.LLMTimeoutSecs, cfg.LLMMaxRetries, llm.NetworkOptions{DNSServer: cfg.LLMDNSServer, ForceIPv4: cfg.LLMForceIPv4})
 		}
 	} else {
 		slog.Info("using mock llm provider (llm disabled by default for privacy compliance)")
@@ -250,7 +276,7 @@ func runAPIServer(
 	watchSourceH := handlers.NewWatchSourceHandler(watchSourceRepo)
 	telegramSourceH := handlers.NewTelegramSourceHandler(telegramSourceRepo, resolver)
 	productH := handlers.NewProductHandler(productRepo, analyticsEngine)
-	offerH := handlers.NewOfferHandler(offerRepo, matchResultRepo, analyticsEngine)
+	offerH := handlers.NewOfferHandler(offerRepo, matchResultRepo, analyticsEngine, messagesRepo)
 	convH := handlers.NewConversationHandler(convRepo, mongoConvRepo, convManager)
 	analyticsH := handlers.NewAnalyticsHandler(analyticsRepo, offerRepo, productRepo, messagesRepo, analyticsEngine)
 

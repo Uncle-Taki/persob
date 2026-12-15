@@ -55,3 +55,16 @@ func TestRevisionKey(t *testing.T) {
 		t.Error("changing MessageText did not change the key")
 	}
 }
+
+func TestRevisionKeyDistinguishesDeletion(t *testing.T) {
+	msg := newRevisionMsg(100, 200, nil, "سلام")
+	live := RevisionKey(msg)
+	msg.Deleted = true
+	deleted := RevisionKey(msg)
+	if deleted == live {
+		t.Fatal("deleted and non-deleted deliveries must have distinct dispatch keys")
+	}
+	if RevisionKey(msg) != deleted {
+		t.Fatal("deletion revision key must be deterministic")
+	}
+}

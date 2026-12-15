@@ -344,26 +344,26 @@ func (r *Resolver) resolveMockSource(rawAddress, normAddr string, addrType Addre
 
 	if strings.Contains(lower, "forum") || strings.Contains(lower, "topic") {
 		detectedType = domain.TelegramSourceTypeForum
-		title = "انجمن گفتگوی بازار و تجهیزات"
+		title = "انجمن تخصصی تجهیزات پزشکی و آزمایشگاهی"
 		if peerID == -1001234567890 {
 			peerID = -1001987654321
 		}
 	} else if strings.Contains(lower, "basic") || strings.Contains(lower, "group_small") {
 		detectedType = domain.TelegramSourceTypeBasicGroup
 		accessType = domain.AccessTypePrivate
-		title = "گروه مبادلات کالا"
+		title = "گروه مبادلات اقلام مصرفی بیمارستان"
 		if peerID == -1001234567890 {
 			peerID = -456789012
 		}
 	} else if strings.Contains(lower, "super") || strings.Contains(lower, "gap") {
 		detectedType = domain.TelegramSourceTypeSupergroup
-		title = "سوپرگروه خرید و فروش لوازم دیجیتال"
+		title = "سوپرگروه توزیع و مبادلات دارویی تهران"
 		if peerID == -1001234567890 {
 			peerID = -1001876543210
 		}
 	} else {
 		detectedType = domain.TelegramSourceTypeBroadcastChannel
-		title = "بازار موبایل و لپتاپ پایتخت"
+		title = "کانال رسمی بازار سلامت و ملزومات درمانی"
 		linkedID := int64(-1001234567899)
 		linkedDiscussion = &linkedID
 		hasDiscussion = true

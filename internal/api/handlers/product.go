@@ -182,3 +182,25 @@ func (h *ProductHandler) GetStatistics(w http.ResponseWriter, r *http.Request) {
 
 	httputil.RespondJSON(w, http.StatusOK, stats)
 }
+
+func (h *ProductHandler) Delete(w http.ResponseWriter, r *http.Request) {
+	if !catalogAdmin(r) {
+		httputil.RespondError(w, http.StatusForbidden, "Administrator access required")
+		return
+	}
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.RespondError(w, http.StatusBadRequest, "Invalid product ID")
+		return
+	}
+	deleted, err := h.productRepo.Delete(r.Context(), id)
+	if err != nil {
+		httputil.RespondError(w, http.StatusInternalServerError, "Failed to delete product")
+		return
+	}
+	if !deleted {
+		httputil.RespondError(w, http.StatusNotFound, "Product not found")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}

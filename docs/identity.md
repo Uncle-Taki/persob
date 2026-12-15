@@ -1,12 +1,12 @@
 # Accounts and sessions (step 2)
 
-The API now authenticates individual password accounts with PostgreSQL-backed, 12-hour opaque sessions. Passwords use bcrypt; the session store contains only token hashes. Browser cookies are HttpOnly, SameSite=Strict, scoped to /api, and Secure in production. State-changing authenticated requests require X-CSRF-Token from the login/session response; login requires JSON and rejects cross-origin browser requests. No public signup exists.
+The API now authenticates individual password accounts with PostgreSQL-backed, 12-hour opaque sessions. New passwords use versioned, domain-separated SHA-256 hex pre-hashing followed by bcrypt, allowing 8–64 Unicode characters without bcrypt’s byte limit. Existing plain bcrypt hashes remain valid; the session store contains only token hashes. Browser cookies are HttpOnly, SameSite=Strict, scoped to /api, and Secure in production. State-changing authenticated requests require X-CSRF-Token from the login/session response; login requires JSON and rejects cross-origin browser requests. No public signup exists.
 
 ## Installation and upgrade
 
 The parent setup-env.py generates a random BOOTSTRAP_ADMIN_PASSWORD and BOOTSTRAP_ADMIN_USERNAME=owner in a private environment file. Keep AUTH_COOKIE_SECURE=true in production and serve the frontend over HTTPS. Use false only for development HTTP; production configuration rejects it.
 
-For an existing private .env, add an explicit bootstrap username and a new password containing 12–72 UTF-8 bytes. Keep the existing OPERATOR_USER_ID so historical ownership is preserved. Do not replace the Telegram session key. Run the new migration before starting the API:
+For an existing private .env, add an explicit bootstrap username and a new password containing 8–64 characters. Keep the existing OPERATOR_USER_ID so historical ownership is preserved. Do not replace the Telegram session key. Run the new migration before starting the API:
 
 ```sh
 docker compose run --rm backend-api migrate

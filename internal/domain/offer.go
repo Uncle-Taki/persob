@@ -68,13 +68,25 @@ type Offer struct {
 	SellerCity           string        `json:"seller_city,omitempty"`
 	SellerArea           string        `json:"seller_area,omitempty"`
 	SellerLocationText   string        `json:"seller_location_text,omitempty"`
-	ListingStatus        ListingStatus `json:"listing_status"`
-	ExtractionConfidence float64       `json:"extraction_confidence"`
-	CreatedAt            time.Time     `json:"created_at"`
-	UpdatedAt            time.Time     `json:"updated_at"`
+	ListingStatus        ListingStatus       `json:"listing_status"`
+	ExtractionConfidence float64             `json:"extraction_confidence"`
+	PriceBasis           string              `json:"price_basis"`
+	PackSize             *int                `json:"pack_size,omitempty"`
+	CreatedAt            time.Time           `json:"created_at"`
+	UpdatedAt            time.Time           `json:"updated_at"`
 
 	// Relational population
-	Product *Product `json:"product,omitempty"`
+	Product *Product            `json:"product,omitempty"`
+	Source  *OfferSourceSummary `json:"source,omitempty"`
+}
+
+type OfferSourceSummary struct {
+	ID             uuid.UUID          `json:"id"`
+	Title          string             `json:"title"`
+	Username       string             `json:"username,omitempty"`
+	TelegramPeerID int64              `json:"telegram_peer_id"`
+	SourceType     TelegramSourceType `json:"source_type"`
+	AccessType     AccessType         `json:"access_type"`
 }
 
 type PriceObservation struct {

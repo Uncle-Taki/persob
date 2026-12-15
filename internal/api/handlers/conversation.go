@@ -148,6 +148,26 @@ func (h *ConversationHandler) Pause(w http.ResponseWriter, r *http.Request) {
 	httputil.RespondJSON(w, http.StatusOK, map[string]string{"message": "Conversation paused"})
 }
 
+func (h *ConversationHandler) Resume(w http.ResponseWriter, r *http.Request) {
+	idStr := chi.URLParam(r, "id")
+	id, err := uuid.Parse(idStr)
+	if err != nil {
+		httputil.RespondError(w, http.StatusBadRequest, "Invalid conversation ID")
+		return
+	}
+
+	if !h.authorized(w, r, id) {
+		return
+	}
+	c, err := h.convManager.Resume(r.Context(), id)
+	if err != nil {
+		httputil.RespondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	httputil.RespondJSON(w, http.StatusOK, map[string]any{"message": "Conversation resumed", "state": c.State})
+}
+
 func (h *ConversationHandler) Close(w http.ResponseWriter, r *http.Request) {
 	idStr := chi.URLParam(r, "id")
 	id, err := uuid.Parse(idStr)

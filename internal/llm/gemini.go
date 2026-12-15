@@ -23,7 +23,7 @@ type GeminiProvider struct {
 	timeout    time.Duration
 }
 
-func NewGeminiProvider(apiKey, model string, timeoutSecs, maxRetries int) *GeminiProvider {
+func NewGeminiProvider(apiKey, model string, timeoutSecs, maxRetries int, network ...NetworkOptions) *GeminiProvider {
 	if model == "" {
 		model = "gemini-2.5-flash"
 	}
@@ -37,7 +37,7 @@ func NewGeminiProvider(apiKey, model string, timeoutSecs, maxRetries int) *Gemin
 	return &GeminiProvider{
 		apiKey:     apiKey,
 		model:      model,
-		httpClient: &http.Client{Timeout: time.Duration(timeoutSecs) * time.Second},
+		httpClient: newProviderHTTPClient(timeoutSecs, network...),
 		maxRetries: maxRetries,
 		timeout:    time.Duration(timeoutSecs) * time.Second,
 	}

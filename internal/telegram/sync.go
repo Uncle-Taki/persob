@@ -41,12 +41,7 @@ func (c *Collector) syncSource(ctx context.Context, s *domain.TelegramSource) er
 	if client == nil {
 		return ErrResolverUnavailable
 	}
-	var peer tg.InputPeerClass
-	if s.SourceType == domain.TelegramSourceTypeBasicGroup {
-		peer = &tg.InputPeerChat{ChatID: -s.TelegramPeerID}
-	} else {
-		peer = &tg.InputPeerChannel{ChannelID: -s.TelegramPeerID - 1000000000000, AccessHash: s.TelegramAccessHash}
-	}
+	peer := sourceInputPeer(s)
 	checkpoint, err := c.telegramSourceRepo.HistoryCheckpoint(ctx, s.ID)
 	if err != nil {
 		return err
@@ -56,7 +51,7 @@ func (c *Collector) syncSource(ctx context.Context, s *domain.TelegramSource) er
 	newest := checkpoint
 	complete := false
 	for seen < c.cfg.TelegramBackfillLimit {
-		batch, err := client.API().MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{Peer: peer, OffsetID: offset, Limit: min(100, c.cfg.TelegramBackfillLimit-seen)})
+		batch, err := c.getHistory(ctx, &tg.MessagesGetHistoryRequest{Peer: peer, OffsetID: offset, Limit: min(100, c.cfg.TelegramBackfillLimit-seen)})
 		if err != nil {
 			if handled, waitErr := HandleFloodWait(ctx, err); handled && waitErr == nil {
 				continue

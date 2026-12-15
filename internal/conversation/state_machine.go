@@ -45,6 +45,8 @@ var validTransitions = map[domain.ConversationState][]domain.ConversationState{
 	domain.ConvStatePaused: {
 		domain.ConvStateActive,
 		domain.ConvStateWaitingForReply,
+		domain.ConvStateAwaitingApproval,
+		domain.ConvStateAwaitingConsent,
 		domain.ConvStateCompleted,
 		domain.ConvStateDeclined,
 	},

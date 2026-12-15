@@ -56,6 +56,30 @@ func TestStateMachineTransitions(t *testing.T) {
 			to:        domain.ConvStateActive,
 			shouldErr: true,
 		},
+		{
+			name:      "PAUSED to ACTIVE",
+			from:      domain.ConvStatePaused,
+			to:        domain.ConvStateActive,
+			shouldErr: false,
+		},
+		{
+			name:      "PAUSED to WAITING_FOR_REPLY",
+			from:      domain.ConvStatePaused,
+			to:        domain.ConvStateWaitingForReply,
+			shouldErr: false,
+		},
+		{
+			name:      "PAUSED to AWAITING_APPROVAL",
+			from:      domain.ConvStatePaused,
+			to:        domain.ConvStateAwaitingApproval,
+			shouldErr: false,
+		},
+		{
+			name:      "PAUSED to AWAITING_CONSENT",
+			from:      domain.ConvStatePaused,
+			to:        domain.ConvStateAwaitingConsent,
+			shouldErr: false,
+		},
 	}
 
 	for _, tt := range tests {

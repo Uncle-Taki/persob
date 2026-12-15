@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -83,12 +84,32 @@ func newToken() (string, error) {
 	return hex.EncodeToString(b), err
 }
 func csrf(raw string) string { return hash("perso-csrf:" + raw) }
+
+// Version the pre-hash so existing bcrypt passwords remain valid. Hex encoding
+// keeps the bcrypt input at 64 ASCII bytes, including for long Unicode passwords.
+const passwordHashPrefix = "bcrypt-sha256:"
+
 func hashPassword(password string) (string, error) {
-	if len(password) < 12 || len(password) > 72 {
-		return "", fmt.Errorf("Password must contain 12–72 UTF-8 bytes")
+	length := utf8.RuneCountInString(password)
+	if !utf8.ValidString(password) || length < 8 || length > 64 {
+		return "", fmt.Errorf("Password must contain 8–64 characters")
 	}
-	b, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-	return string(b), err
+	b, err := bcrypt.GenerateFromPassword([]byte(hash("persop:password:v1:"+password)), bcrypt.DefaultCost)
+	if err != nil {
+		return "", err
+	}
+	return passwordHashPrefix + string(b), nil
+}
+
+func passwordMatches(encoded, password string) bool {
+	if strings.HasPrefix(encoded, passwordHashPrefix) {
+		return bcrypt.CompareHashAndPassword([]byte(strings.TrimPrefix(encoded, passwordHashPrefix)), []byte(hash("persop:password:v1:"+password))) == nil
+	}
+	// Legacy hashes use the original UTF-8 bytes with no normalization/truncation.
+	if len(password) > 72 {
+		return false
+	}
+	return bcrypt.CompareHashAndPassword([]byte(encoded), []byte(password)) == nil
 }
 
 const columns = `id,username,COALESCE(email,''),COALESCE(full_name,''),role,active,preferences,password_hash,created_at,updated_at`
@@ -217,7 +238,7 @@ func (s *Service) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Username = strings.ToLower(strings.TrimSpace(req.Username))
-	if !usernamePattern.MatchString(req.Username) || len(req.Password) > 72 {
+	if !usernamePattern.MatchString(req.Username) || !utf8.ValidString(req.Password) || utf8.RuneCountInString(req.Password) > 72 {
 		httputil.RespondError(w, 401, "Invalid username or password")
 		return
 	}
@@ -244,7 +265,7 @@ func (s *Service) Login(w http.ResponseWriter, r *http.Request) {
 	if err == nil && u.PasswordHash != "" {
 		candidate = []byte(u.PasswordHash)
 	}
-	matched := bcrypt.CompareHashAndPassword(candidate, []byte(req.Password)) == nil
+	matched := passwordMatches(string(candidate), req.Password)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		respondError(w, err)
 		return
@@ -664,7 +685,7 @@ func (s *Service) password(w http.ResponseWriter, r *http.Request, self bool) {
 		httputil.RespondError(w, 403, "Not permitted to reset this account")
 		return
 	}
-	if self && bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.Current)) != nil {
+	if self && !passwordMatches(u.PasswordHash, req.Current) {
 		httputil.RespondError(w, 400, "Current password is incorrect")
 		return
 	}

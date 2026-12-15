@@ -54,3 +54,32 @@ func ListingItems(msg *domain.TelegramMessage, ext *domain.ExtractedMessage) []L
 	}
 	return result
 }
+
+// DetectPriceBasis determines the unit/packaging basis of a seller offer
+func DetectPriceBasis(evidence string, packSize int, unit string) (string, *int) {
+	norm := strings.ToLower(evidence + " " + unit)
+	var ps *int
+	if packSize > 0 {
+		ps = &packSize
+	}
+	if strings.Contains(norm, "کارتن") || strings.Contains(norm, "carton") {
+		return "carton", ps
+	}
+	if strings.Contains(norm, "جعبه") || strings.Contains(norm, "box") {
+		return "box", ps
+	}
+	if strings.Contains(norm, "بسته") || strings.Contains(norm, "pack") {
+		return "pack", ps
+	}
+	if strings.Contains(norm, "عدد") || strings.Contains(norm, "دانه") || strings.Contains(norm, "دونه") ||
+		strings.Contains(norm, "واحد") || strings.Contains(norm, "piece") || strings.Contains(norm, "unit") ||
+		strings.Contains(norm, "تکی") || strings.Contains(norm, "بطری") || strings.Contains(norm, "دستگاه") {
+		return "unit", ps
+	}
+	if packSize == 1 {
+		return "unit", ps
+	} else if packSize > 1 {
+		return "pack", ps
+	}
+	return "unknown", ps
+}

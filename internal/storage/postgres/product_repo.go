@@ -200,3 +200,13 @@ func (r *ProductRepo) AddAlias(ctx context.Context, alias *domain.ProductAlias) 
 		alias.ID, alias.ProductID, alias.Alias, alias.NormalizedAlias, alias.Locale, alias.AliasType,
 	).Scan(&alias.CreatedAt)
 }
+
+// Delete removes the catalog entry. Existing foreign keys retain offer/conversation
+// records with a null product ID and remove dependent aliases, interests and stats.
+func (r *ProductRepo) Delete(ctx context.Context, id uuid.UUID) (bool, error) {
+	result, err := r.db.Pool.Exec(ctx, "DELETE FROM products WHERE id=$1", id)
+	if err != nil {
+		return false, fmt.Errorf("delete product: %w", err)
+	}
+	return result.RowsAffected() > 0, nil
+}

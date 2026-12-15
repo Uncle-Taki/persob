@@ -20,9 +20,9 @@ var configEnvKeys = []string{
 	"POSTGRES_HOST", "POSTGRES_PORT", "POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB", "POSTGRES_SSLMODE",
 	"MONGODB_URI", "MONGODB_DATABASE",
 	"REDIS_ADDR", "REDIS_PASSWORD", "REDIS_DB", "REDIS_STREAM_KEY", "REDIS_CONSUMER_GROUP", "REDIS_CONSUMER_NAME",
-	"TELEGRAM_APP_ID", "TELEGRAM_APP_HASH", "TELEGRAM_PHONE_NUMBER", "TELEGRAM_SESSION_DIR",
+	"TELEGRAM_PROXY_URL", "TELEGRAM_APP_ID", "TELEGRAM_APP_HASH", "TELEGRAM_PHONE_NUMBER", "TELEGRAM_SESSION_DIR",
 	"TELEGRAM_SESSION_STORAGE_KEY", "TELEGRAM_MOCK_MODE", "TELEGRAM_MOCK_HEALTHCARE",
-	"LLM_ENABLED", "LLM_PROVIDER", "LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY", "GEMINI_API_KEY", "GEMINI_MODEL", "LLM_TIMEOUT_SECONDS", "LLM_MAX_RETRIES",
+	"LLM_DNS_SERVER", "LLM_FORCE_IPV4", "LLM_ENABLED", "LLM_PROVIDER", "LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY", "GEMINI_API_KEY", "GEMINI_MODEL", "LLM_TIMEOUT_SECONDS", "LLM_MAX_RETRIES",
 	"WORKER_CONCURRENCY", "BATCH_SIZE", "POLL_INTERVAL_MS",
 	"CONVERSATION_MAX_QUESTIONS", "CONVERSATION_COOLDOWN_HOURS", "CONVERSATION_AUTO_APPROVE",
 	"OUTREACH_QUIET_HOURS", "CONVERSATION_FIELDS",
@@ -284,4 +284,47 @@ func TestInQuietHours(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestLLMNetworkConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		server string
+		valid  bool
+	}{
+		{"192.168.1.1", true}, {"127.0.0.1:5353", true}, {"router.local", false}, {"192.168.1.1:0", false}, {"192.168.1.1:65536", false}, {"::1", false},
+	} {
+		t.Run(tc.server, func(t *testing.T) {
+			clearConfigEnv(t)
+			t.Setenv("LLM_DNS_SERVER", tc.server)
+			t.Setenv("LLM_FORCE_IPV4", "true")
+			cfg, err := Load()
+			if (err == nil) != tc.valid {
+				t.Fatalf("valid=%t err=%v", tc.valid, err)
+			}
+			if tc.valid && (cfg.LLMDNSServer != tc.server || !cfg.LLMForceIPv4) {
+				t.Fatal("network configuration not loaded")
+			}
+		})
+	}
+}
+
+func TestTelegramProxyConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		raw   string
+		valid bool
+	}{
+		{"socks5://127.0.0.1:10808", true}, {"socks5+unix:///data/proxy/socks.sock", true}, {"http://127.0.0.1:10808", false}, {"socks5://", false}, {"socks5+unix://host/path", false}, {"socks5://localhost:99999", false},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			clearConfigEnv(t)
+			t.Setenv("TELEGRAM_PROXY_URL", tc.raw)
+			cfg, err := Load()
+			if (err == nil) != tc.valid {
+				t.Fatalf("valid=%t err=%v", tc.valid, err)
+			}
+			if tc.valid && cfg.TelegramProxyURL != tc.raw {
+				t.Fatal("proxy configuration lost")
+			}
+		})
+	}
 }

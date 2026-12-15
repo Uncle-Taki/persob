@@ -245,3 +245,38 @@ func TestCovProductListQueryError(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
+
+func TestCovProductDeletePreservesOffersAndRemovesBookmarks(t *testing.T) {
+	db := covDB(t, true)
+	ctx := context.Background()
+	repo := postgres.NewProductRepo(db)
+	covProduct(t, db, covProductA, "Delete me", "B", "M", "C")
+	covUser(t, db, covBuyerID, "delete_buyer")
+	if _, err := db.Pool.Exec(ctx, `INSERT INTO interests(user_id,product_id) VALUES($1,$2)`, covBuyerID, covProductA); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.AddAlias(ctx, &domain.ProductAlias{ProductID: covProductA, Alias: "sample", NormalizedAlias: "sample", Locale: "en", AliasType: "nickname"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Pool.Exec(ctx, `INSERT INTO offers(id,product_id,source_message_id,seller_id) VALUES($1,$2,'delete_test',123)`, covOfferID1, covProductA); err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := repo.Delete(ctx, covProductA)
+	if err != nil || !deleted {
+		t.Fatalf("delete=%t err=%v", deleted, err)
+	}
+	var productID *uuid.UUID
+	if err := db.Pool.QueryRow(ctx, `SELECT product_id FROM offers WHERE id=$1`, covOfferID1).Scan(&productID); err != nil || productID != nil {
+		t.Fatalf("offer lost or still linked: %v %v", productID, err)
+	}
+	for _, table := range []string{"interests", "product_aliases"} {
+		var count int
+		if err := db.Pool.QueryRow(ctx, "SELECT count(*) FROM "+table+" WHERE product_id=$1", covProductA).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("%s count=%d err=%v", table, count, err)
+		}
+	}
+	deleted, err = repo.Delete(ctx, covProductA)
+	if err != nil || deleted {
+		t.Fatalf("second delete=%t err=%v", deleted, err)
+	}
+}

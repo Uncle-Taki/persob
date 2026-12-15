@@ -241,6 +241,11 @@ func (r *TelegramSourceRepo) ListActiveSources(ctx context.Context) ([]*domain.T
 }
 
 func (r *TelegramSourceRepo) UpdateStatus(ctx context.Context, id uuid.UUID, status domain.IngestionStatus, isActive *bool) error {
+	tx, err := r.db.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
 	query := `
 		UPDATE telegram_sources
 		SET ingestion_status = $2,
@@ -248,14 +253,19 @@ func (r *TelegramSourceRepo) UpdateStatus(ctx context.Context, id uuid.UUID, sta
 		    updated_at = NOW()
 		WHERE id = $1 AND deleted_at IS NULL
 	`
-	cmd, err := r.db.Pool.Exec(ctx, query, id, string(status), isActive)
+	cmd, err := tx.Exec(ctx, query, id, string(status), isActive)
 	if err != nil {
 		return fmt.Errorf("update telegram source status: %w", err)
 	}
 	if cmd.RowsAffected() == 0 {
 		return errors.New("source not found")
 	}
-	return nil
+	if _, err = tx.Exec(ctx, `UPDATE source_crawls SET status='paused',claim_token=NULL,lease_until=NULL,updated_at=NOW()
+ WHERE source_id=$1 AND status IN ('queued','running','waiting')
+ AND EXISTS(SELECT 1 FROM telegram_sources WHERE id=$1 AND (NOT is_active OR ingestion_status<>'active'))`, id); err != nil {
+		return fmt.Errorf("pause source crawls: %w", err)
+	}
+	return tx.Commit(ctx)
 }
 
 func (r *TelegramSourceRepo) UpdateSyncCheckpoint(ctx context.Context, id uuid.UUID, lastMsgID int64, syncedAt time.Time) error {

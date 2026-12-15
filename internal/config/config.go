@@ -13,6 +13,9 @@ import (
 )
 
 type Config struct {
+	TelegramProxyURL     string
+	LLMDNSServer         string
+	LLMForceIPv4         bool
 	BootstrapUsername    string
 	BootstrapPassword    string
 	AuthCookieSecure     bool
@@ -132,15 +135,18 @@ func Load() (*Config, error) {
 		TelegramMockHealthcare:    getEnvAsBool("TELEGRAM_MOCK_HEALTHCARE", false),
 
 		// LLM disabled by default for privacy & Telegram Terms compliance
-		LLMEnabled:     getEnvAsBool("LLM_ENABLED", false),
-		LLMProvider:    getEnv("LLM_PROVIDER", "gemini"),
-		LLMBaseURL:     getEnv("LLM_BASE_URL", "http://llm-mock:8091/v1"),
-		LLMModel:       getEnv("LLM_MODEL", "perso-healthcare-mock"),
-		LLMAPIKey:      getEnv("LLM_API_KEY", ""),
-		GeminiAPIKey:   getEnv("GEMINI_API_KEY", ""),
-		GeminiModel:    getEnv("GEMINI_MODEL", "gemini-2.5-flash"),
-		LLMTimeoutSecs: getEnvAsInt("LLM_TIMEOUT_SECONDS", 15),
-		LLMMaxRetries:  getEnvAsInt("LLM_MAX_RETRIES", 3),
+		TelegramProxyURL: getEnv("TELEGRAM_PROXY_URL", ""),
+		LLMDNSServer:     getEnv("LLM_DNS_SERVER", ""),
+		LLMForceIPv4:     getEnvAsBool("LLM_FORCE_IPV4", false),
+		LLMEnabled:       getEnvAsBool("LLM_ENABLED", false),
+		LLMProvider:      getEnv("LLM_PROVIDER", "gemini"),
+		LLMBaseURL:       getEnv("LLM_BASE_URL", "http://llm-mock:8091/v1"),
+		LLMModel:         getEnv("LLM_MODEL", "perso-healthcare-mock"),
+		LLMAPIKey:        getEnv("LLM_API_KEY", ""),
+		GeminiAPIKey:     getEnv("GEMINI_API_KEY", ""),
+		GeminiModel:      getEnv("GEMINI_MODEL", "gemini-2.5-flash"),
+		LLMTimeoutSecs:   getEnvAsInt("LLM_TIMEOUT_SECONDS", 15),
+		LLMMaxRetries:    getEnvAsInt("LLM_MAX_RETRIES", 3),
 
 		WorkerConcurrency: getEnvAsInt("WORKER_CONCURRENCY", 4),
 		BatchSize:         getEnvAsInt("BATCH_SIZE", 20),
@@ -159,6 +165,43 @@ func Load() (*Config, error) {
 	}
 	if cfg.DemoAuthEnabled && cfg.Environment != "development" && cfg.Environment != "test" {
 		return nil, fmt.Errorf("DEMO_AUTH_ENABLED is permitted only in development or test")
+	}
+	if cfg.TelegramProxyURL != "" {
+		u, e := url.Parse(cfg.TelegramProxyURL)
+		if e != nil || u.RawQuery != "" || u.Fragment != "" {
+			return nil, fmt.Errorf("invalid TELEGRAM_PROXY_URL")
+		}
+		switch u.Scheme {
+		case "socks5", "socks5h":
+			if u.Hostname() == "" || (u.Path != "" && u.Path != "/") {
+				return nil, fmt.Errorf("TELEGRAM_PROXY_URL requires a SOCKS host")
+			}
+			if u.Port() != "" {
+				port, e := strconv.Atoi(u.Port())
+				if e != nil || port < 1 || port > 65535 {
+					return nil, fmt.Errorf("invalid TELEGRAM_PROXY_URL port")
+				}
+			}
+		case "socks5+unix":
+			if u.Host != "" || u.User != nil || !strings.HasPrefix(u.Path, "/") {
+				return nil, fmt.Errorf("TELEGRAM_PROXY_URL requires an absolute Unix socket path")
+			}
+		default:
+			return nil, fmt.Errorf("TELEGRAM_PROXY_URL requires socks5, socks5h or socks5+unix")
+		}
+	}
+	if cfg.LLMDNSServer != "" {
+		host := cfg.LLMDNSServer
+		if parsed, port, err := net.SplitHostPort(host); err == nil {
+			n, e := strconv.Atoi(port)
+			if e != nil || n < 1 || n > 65535 {
+				return nil, fmt.Errorf("LLM_DNS_SERVER requires a valid DNS port")
+			}
+			host = parsed
+		}
+		if net.ParseIP(host) == nil || net.ParseIP(host).To4() == nil {
+			return nil, fmt.Errorf("LLM_DNS_SERVER requires an IPv4 address with optional port")
+		}
 	}
 	if cfg.LLMEnabled {
 		switch cfg.LLMProvider {

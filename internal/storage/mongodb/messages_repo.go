@@ -24,24 +24,38 @@ func NewMessagesRepo(db *DB) *MessagesRepo {
 
 // UpsertMessage keeps both first-seen and current text, with a stable peer/message identity.
 func (r *MessagesRepo) UpsertMessage(ctx context.Context, msg *domain.TelegramMessage) error {
+	_, err := r.UpsertMessageWithOutcome(ctx, msg)
+	return err
+}
+
+// UpsertMessageWithOutcome atomically accepts only a changed, current revision.
+// Returning the preimage keeps outcomes correct when deliveries race each other
+// or a worker updates processing/dispatch state concurrently.
+func (r *MessagesRepo) UpsertMessageWithOutcome(ctx context.Context, msg *domain.TelegramMessage) (domain.IngestOutcome, error) {
 	if msg.ReceivedAt.IsZero() {
 		msg.ReceivedAt = time.Now()
-	}
-	if msg.ProcessingStatus == "" {
-		msg.ProcessingStatus = domain.ProcessingStatusPending
 	}
 	if msg.ProcessingVersion == 0 {
 		msg.ProcessingVersion = 1
 	}
-
-	filter := bson.M{
-		"telegram_chat_id":    msg.TelegramChatID,
-		"telegram_message_id": msg.TelegramMessageID,
-	}
-
-	// Preserve first-seen text for old and new documents while making the current
-	// text readable by workers after an edit. Pipeline updates avoid a read/write race.
+	filter := bson.M{"telegram_chat_id": msg.TelegramChatID, "telegram_message_id": msg.TelegramMessageID}
 	literal := func(v interface{}) bson.M { return bson.M{"$literal": v} }
+	storedDate := bson.M{"$ifNull": bson.A{"$message_date", literal(time.Time{})}}
+	storedRevision := bson.M{"$ifNull": bson.A{"$edited_date", bson.M{"$cond": bson.A{
+		bson.M{"$eq": bson.A{storedDate, literal(time.Time{})}}, "$received_at", "$message_date",
+	}}}}
+	revision := messageRevisionTime(msg)
+	stale := bson.M{"$or": bson.A{
+		bson.M{"$gt": bson.A{storedRevision, literal(revision)}},
+		// At an equal revision a tombstone wins over a late history delivery.
+		bson.M{"$and": bson.A{bson.M{"$eq": bson.A{"$deleted", true}}, literal(!msg.Deleted), bson.M{"$gte": bson.A{storedRevision, literal(revision)}}}},
+	}}
+	same := bson.M{"$and": bson.A{
+		bson.M{"$eq": bson.A{"$message_text", literal(msg.MessageText)}},
+		bson.M{"$eq": bson.A{bson.M{"$ifNull": bson.A{"$edited_date", nil}}, literal(msg.EditedDate)}},
+		bson.M{"$eq": bson.A{bson.M{"$ifNull": bson.A{"$deleted", false}}, literal(msg.Deleted)}},
+	}}
+	accept := bson.M{"$and": bson.A{bson.M{"$not": bson.A{stale}}, bson.M{"$not": bson.A{same}}}}
 	insertValues := bson.M{
 		"telegram_peer_id": msg.TelegramPeerID,
 		"received_at":      msg.ReceivedAt, "message_date": msg.MessageDate,
@@ -57,36 +71,70 @@ func (r *MessagesRepo) UpsertMessage(ctx context.Context, msg *domain.TelegramMe
 	firstSeen["original_message_text"] = bson.M{"$ifNull": bson.A{"$original_message_text", bson.M{"$ifNull": bson.A{"$message_text", literal(msg.MessageText)}}}}
 	current := bson.M{
 		"source_id": literal(msg.SourceID),
-		"deleted":   literal(msg.Deleted), "dispatch_pending": literal(true), "dispatch_hash": literal(domain.RevisionKey(msg)), "message_text": literal(msg.MessageText), "normalized_text": literal(msg.NormalizedText),
-		"processing_status": literal(msg.ProcessingStatus), "processing_version": literal(msg.ProcessingVersion),
+		"deleted":   literal(msg.Deleted), "dispatch_pending": literal(true), "dispatch_hash": literal(domain.RevisionKey(msg)),
+		"message_text": literal(msg.MessageText), "normalized_text": literal(msg.NormalizedText),
+		"processing_status": literal(domain.ProcessingStatusPending), "processing_version": literal(msg.ProcessingVersion),
 		"topic_id": literal(msg.TopicID), "linked_post_id": literal(msg.LinkedPostID),
 		"source_type": literal(msg.SourceType), "reply_to_message_id": literal(msg.ReplyToMessageID),
 		"media_metadata": literal(msg.MediaMetadata), "message_entities": literal(msg.MessageEntities),
+		"edited_date": literal(msg.EditedDate),
+		// A completed record may already have a TTL. An accepted edit must stay
+		// durable until both dispatch and processing have finished again.
+		"expires_at": "$$REMOVE",
 	}
-	if msg.EditedDate != nil {
-		current["edited_date"] = literal(msg.EditedDate)
-	}
-	// Reordered deliveries must not replace the latest raw revision with older
-	// text or resurrect an older dispatch marker. First-seen evidence is immutable.
-	revision := msg.MessageDate
-	if msg.EditedDate != nil {
-		revision = *msg.EditedDate
-	}
-	if revision.IsZero() {
-		revision = msg.ReceivedAt
-	}
-	newer := bson.M{"$lte": bson.A{bson.M{"$ifNull": bson.A{"$edited_date", "$message_date"}}, literal(revision)}}
 	for field, value := range current {
-		current[field] = bson.M{"$cond": bson.A{newer, value, "$" + field}}
+		current[field] = bson.M{"$cond": bson.A{accept, value, "$" + field}}
 	}
-	update := mongo.Pipeline{bson.D{{Key: "$set", Value: firstSeen}}, bson.D{{Key: "$set", Value: current}}}
+	// Evaluate acceptance before filling first-seen timestamps on legacy records.
+	// Each stage reads a single consistent document snapshot.
+	updateFields := firstSeen
+	for field, value := range current {
+		updateFields[field] = value
+	}
+	update := mongo.Pipeline{bson.D{{Key: "$set", Value: updateFields}}}
+	opts := options.FindOneAndUpdate().SetUpsert(true).SetReturnDocument(options.Before)
+	for attempt := 0; attempt < 2; attempt++ {
+		var before domain.TelegramMessage
+		err := r.coll.FindOneAndUpdate(ctx, filter, update, opts).Decode(&before)
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return domain.IngestInserted, nil
+		}
+		if mongo.IsDuplicateKeyError(err) && attempt == 0 {
+			// Another insert won the unique peer/message index. Re-evaluate the
+			// incoming revision atomically against that newly persisted document.
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("upsert telegram message: %w", err)
+		}
+		return messageIngestOutcome(&before, msg), nil
+	}
+	return "", errors.New("upsert telegram message: duplicate insertion retry exhausted")
+}
 
-	opts := options.Update().SetUpsert(true)
-	_, err := r.coll.UpdateOne(ctx, filter, update, opts)
-	if err != nil {
-		return fmt.Errorf("upsert telegram message: %w", err)
+func messageRevisionTime(msg *domain.TelegramMessage) time.Time {
+	if msg.EditedDate != nil {
+		return msg.EditedDate.Truncate(time.Millisecond)
 	}
-	return nil
+	if !msg.MessageDate.IsZero() {
+		return msg.MessageDate.Truncate(time.Millisecond)
+	}
+	return msg.ReceivedAt.Truncate(time.Millisecond)
+}
+
+func messageIngestOutcome(before, incoming *domain.TelegramMessage) domain.IngestOutcome {
+	previous, next := messageRevisionTime(before), messageRevisionTime(incoming)
+	if previous.After(next) || (before.Deleted && !incoming.Deleted && !previous.Before(next)) {
+		return domain.IngestStale
+	}
+	sameEdit := before.EditedDate == nil && incoming.EditedDate == nil
+	if before.EditedDate != nil && incoming.EditedDate != nil {
+		sameEdit = before.EditedDate.Truncate(time.Millisecond).Equal(incoming.EditedDate.Truncate(time.Millisecond))
+	}
+	if before.MessageText == incoming.MessageText && before.Deleted == incoming.Deleted && sameEdit {
+		return domain.IngestUnchanged
+	}
+	return domain.IngestUpdated
 }
 
 func (r *MessagesRepo) GetByChatAndMessageID(ctx context.Context, chatID, messageID int64) (*domain.TelegramMessage, error) {

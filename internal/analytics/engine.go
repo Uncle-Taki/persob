@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -57,11 +58,25 @@ func (e *Engine) calculateProductStatistics(ctx context.Context, productID uuid.
 		return nil, fmt.Errorf("get active offers: %w", err)
 	}
 
-	// Extract confirmed Toman prices (excluding zero / nil / unconfirmed)
+	cBasis, cPack := CanonicalBasis(product)
 	var prices []int64
 	for _, o := range offers {
-		if o.PriceAmount != nil && *o.PriceAmount > 0 {
-			prices = append(prices, domain.TomanAmount(*o.PriceAmount, o.PriceCurrency))
+		if normP, ok := NormalizePriceToBasis(o, cBasis, cPack); ok && normP > 0 {
+			prices = append(prices, normP)
+		}
+	}
+	if len(prices) == 0 {
+		basisGroups := map[string][]int64{}
+		for _, o := range offers {
+			if o.PriceAmount != nil && *o.PriceAmount > 0 && o.PriceBasis != "" && o.PriceBasis != "unknown" {
+				basisGroups[o.PriceBasis] = append(basisGroups[o.PriceBasis], domain.TomanAmount(*o.PriceAmount, o.PriceCurrency))
+			}
+		}
+		for b, grp := range basisGroups {
+			if len(grp) > len(prices) {
+				prices = grp
+				cBasis = b
+			}
 		}
 	}
 
@@ -72,7 +87,7 @@ func (e *Engine) calculateProductStatistics(ctx context.Context, productID uuid.
 			Currency:       domain.CurrencyToman,
 			SampleCount:    0,
 			PriceTrend:     "insufficient_data",
-			Methodology:    "No confirmed price observations available",
+			Methodology:    "No confirmed compatible price observations available",
 			LastCalculated: time.Now(),
 		}, nil
 	}
@@ -314,4 +329,70 @@ func determinePriceTrend(offers []domain.Offer) string {
 		return "falling"
 	}
 	return "stable"
+}
+
+// CanonicalBasis determines the default packaging basis and pack quantity of a catalog product
+func CanonicalBasis(product *domain.Product) (string, int) {
+	if product == nil {
+		return "unit", 1
+	}
+	norm := strings.ToLower(product.Unit)
+	ps := 1
+	if product.PackSize != nil && *product.PackSize > 0 {
+		ps = *product.PackSize
+	}
+	if strings.Contains(norm, "کارتن") || strings.Contains(norm, "carton") {
+		return "carton", ps
+	}
+	if strings.Contains(norm, "جعبه") || strings.Contains(norm, "box") {
+		return "box", ps
+	}
+	if strings.Contains(norm, "بسته") || strings.Contains(norm, "pack") {
+		return "pack", ps
+	}
+	if ps > 1 {
+		return "pack", ps
+	}
+	return "unit", ps
+}
+
+// NormalizePriceToBasis normalizes an offer's price to the target canonical basis when compatible
+func NormalizePriceToBasis(o domain.Offer, canonicalBasis string, canonicalPackSize int) (int64, bool) {
+	if o.PriceAmount == nil || *o.PriceAmount <= 0 {
+		return 0, false
+	}
+	amount := domain.TomanAmount(*o.PriceAmount, o.PriceCurrency)
+	basis := o.PriceBasis
+	if basis == "" || basis == "unknown" {
+		return 0, false
+	}
+	offerPackSize := 1
+	if o.PackSize != nil && *o.PackSize > 0 {
+		offerPackSize = *o.PackSize
+	}
+
+	if basis == canonicalBasis {
+		if canonicalBasis == "unit" {
+			return amount, true
+		}
+		if offerPackSize == canonicalPackSize || canonicalPackSize <= 0 {
+			return amount, true
+		}
+		if offerPackSize > 0 {
+			unitPrice := float64(amount) / float64(offerPackSize)
+			return int64(unitPrice * float64(canonicalPackSize)), true
+		}
+		return amount, true
+	}
+
+	// Different basis: normalize if relationship is known
+	if canonicalBasis == "unit" && offerPackSize > 0 && (basis == "box" || basis == "pack") {
+		return int64(float64(amount) / float64(offerPackSize)), true
+	}
+	if (canonicalBasis == "box" || canonicalBasis == "pack") && canonicalPackSize > 0 && basis == "unit" {
+		return amount * int64(canonicalPackSize), true
+	}
+
+	// Incompatible or unknown packaging ratio
+	return 0, false
 }

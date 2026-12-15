@@ -290,6 +290,8 @@ func (p *MessageProcessor) handleSellerAdvertisement(
 			priceConfidence = pr.Confidence
 		}
 
+		basis, packSize := extraction.DetectPriceBasis(extProd.EvidenceSpan+" "+msg.MessageText, extProd.PackSize, extProd.Unit)
+
 		offer := &domain.Offer{
 			ID:            uuid.New(),
 			SourceItemKey: item.Key, SourceRevisionAt: revision, SourcePublishedAt: &msg.MessageDate, SourceID: sourceID,
@@ -312,6 +314,8 @@ func (p *MessageProcessor) handleSellerAdvertisement(
 			SellerLocationText:   locText,
 			ListingStatus:        domain.ListingStatusActive,
 			ExtractionConfidence: ext.Confidence,
+			PriceBasis:           basis,
+			PackSize:             packSize,
 		}
 
 		if matchRes != nil && extProd.Variant != "" {

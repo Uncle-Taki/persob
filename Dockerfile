@@ -35,8 +35,8 @@ RUN addgroup -g 10001 -S perso && \
     adduser -u 10001 -S perso -G perso
 
 # Persistent directories
-RUN mkdir -p /data/sessions && \
-    chown -R perso:perso /data/sessions
+RUN mkdir -p /data/sessions /data/proxy && \
+    chown -R perso:perso /data/sessions /data/proxy
 
 WORKDIR /app
 

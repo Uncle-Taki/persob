@@ -3,7 +3,6 @@ package analytics
 import (
 	"fmt"
 	"math"
-
 	"time"
 
 	"github.com/perso/perso-mind/internal/domain"
@@ -13,40 +12,72 @@ import (
 func ScoreOffer(offer domain.Offer, medianPrice int64) domain.ScoreBreakdown {
 	// 1. Price Competitiveness (35% weight)
 	priceScore := 0.5
+	priceExplanation := ""
 	if offer.PriceAmount != nil && *offer.PriceAmount > 0 && medianPrice > 0 {
-		ratio := float64(domain.TomanAmount(*offer.PriceAmount, offer.PriceCurrency)) / float64(medianPrice)
-		if ratio <= 0.80 {
-			priceScore = 1.0 // 20%+ cheaper than median
-		} else if ratio <= 0.90 {
-			priceScore = 0.90
-		} else if ratio <= 1.0 {
-			priceScore = 0.75
-		} else if ratio <= 1.15 {
-			priceScore = 0.55
-		} else if ratio <= 1.30 {
-			priceScore = 0.35
+		compatible := true
+		normPrice := domain.TomanAmount(*offer.PriceAmount, offer.PriceCurrency)
+		if offer.Product != nil {
+			cBasis, cPack := CanonicalBasis(offer.Product)
+			if p, ok := NormalizePriceToBasis(offer, cBasis, cPack); ok {
+				normPrice = p
+			} else {
+				compatible = false
+			}
+		} else if offer.PriceBasis == "unknown" {
+			compatible = false
+		}
+
+		if compatible && normPrice > 0 {
+			ratio := float64(normPrice) / float64(medianPrice)
+			if ratio <= 0.80 {
+				priceScore = 1.0 // 20%+ cheaper than median
+			} else if ratio <= 0.90 {
+				priceScore = 0.90
+			} else if ratio <= 1.0 {
+				priceScore = 0.75
+			} else if ratio <= 1.15 {
+				priceScore = 0.55
+			} else if ratio <= 1.30 {
+				priceScore = 0.35
+			} else {
+				priceScore = 0.15
+			}
+			priceExplanation = fmt.Sprintf("قیمت: %.0f%% (وزن ۳۵٪)", priceScore*100)
 		} else {
-			priceScore = 0.15
+			priceScore = 0.5
+			priceExplanation = "قیمت: مبنا نامشخص یا ناسازگار (وزن ۳۵٪)"
 		}
 	} else if offer.PriceAmount == nil {
 		priceScore = 0.2 // Missing price penalty
+		priceExplanation = "قیمت: بدون قیمت (وزن ۳۵٪)"
+	} else {
+		priceExplanation = "قیمت: در انتظار تحلیل (وزن ۳۵٪)"
 	}
 
 	// 2. Product Condition (20% weight)
 	condScore := 0.4
+	condLabel := "نامشخص"
 	switch offer.Condition {
 	case domain.ConditionNew:
 		condScore = 1.0
+		condLabel = "نو"
 	case domain.ConditionLikeNew:
 		condScore = 0.85
+		condLabel = "در حد نو"
 	case domain.ConditionUsedGood:
 		condScore = 0.70
+		condLabel = "کارکرده خوب"
 	case domain.ConditionUsedFair:
 		condScore = 0.50
+		condLabel = "کارکرده متوسط"
 	case domain.ConditionUsedPoor:
 		condScore = 0.20
+		condLabel = "کارکرده ضعیف"
 	case domain.ConditionUnknown:
 		condScore = 0.40
+		condLabel = "نامشخص"
+	default:
+		condLabel = string(offer.Condition)
 	}
 
 	// 3. Freshness (15% weight)
@@ -84,11 +115,8 @@ func ScoreOffer(offer domain.Offer, medianPrice int64) domain.ScoreBreakdown {
 			variantScore = 0
 		}
 	}
-	// A user location preference has not been configured in the phase-one interest
-	// model; an arbitrary city must not receive a fabricated compatibility boost.
 	locScore := 0.5
 
-	// Weighted sum
 	finalScore := (priceScore * 35.0) +
 		(condScore * 20.0) +
 		(freshScore * 15.0) +
@@ -97,10 +125,10 @@ func ScoreOffer(offer domain.Offer, medianPrice int64) domain.ScoreBreakdown {
 		(locScore * 10.0)
 
 	explanation := fmt.Sprintf(
-		"امتیاز کل: %.1f از ۱۰۰ | قیمت: %.0f%% (وزن ۳۵٪)، وضعیت کالا: %s (وزن ۲۰٪)، تازگی: %.1f ساعت پیش (وزن ۱۵٪)، اعتماد استخراج: %.0f%%",
+		"امتیاز کل: %.1f از ۱۰۰ | %s، وضعیت کالا: %s (وزن ۲۰٪)، تازگی: %.1f ساعت پیش (وزن ۱۵٪)، اعتماد استخراج: %.0f%%",
 		finalScore,
-		priceScore*100,
-		offer.Condition,
+		priceExplanation,
+		condLabel,
 		ageHours,
 		confScore*100,
 	)

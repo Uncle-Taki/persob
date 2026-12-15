@@ -131,6 +131,9 @@ func NewRouter(h *Handlers) http.Handler {
 				r.Post("/", h.TelegramSourceHandler.Create)
 				r.Get("/{id}", h.TelegramSourceHandler.Get)
 				r.Get("/{id}/capabilities", h.TelegramSourceHandler.GetCapabilities)
+				r.Post("/{id}/crawls", h.TelegramSourceHandler.CreateCrawl)
+				r.Get("/{id}/crawls/latest", h.TelegramSourceHandler.LatestCrawl)
+				r.Post("/{id}/crawls/{jobId}/{action}", h.TelegramSourceHandler.ControlCrawl)
 				if h.Identity != nil {
 					r.Get("/{id}/assignments", h.Identity.SourceAssignments)
 					r.Put("/{id}/assignments", h.Identity.SourceAssignments)
@@ -146,6 +149,7 @@ func NewRouter(h *Handlers) http.Handler {
 			r.Post("/", h.ProductHandler.Create)
 			r.Get("/{id}", h.ProductHandler.GetByID)
 			r.Patch("/{id}", h.ProductHandler.Update)
+			r.Delete("/{id}", h.ProductHandler.Delete)
 			r.Get("/{id}/statistics", h.ProductHandler.GetStatistics)
 		})
 
@@ -153,6 +157,7 @@ func NewRouter(h *Handlers) http.Handler {
 		r.Route("/offers", func(r chi.Router) {
 			r.Get("/", h.OfferHandler.List)
 			r.Get("/{id}", h.OfferHandler.GetByID)
+			r.Get("/{id}/message", h.OfferHandler.Message)
 		})
 
 		// Matches
@@ -164,6 +169,7 @@ func NewRouter(h *Handlers) http.Handler {
 			r.Get("/{id}", h.ConversationHandler.GetByID)
 			r.Post("/{id}/approve", h.ConversationHandler.Approve)
 			r.Post("/{id}/pause", h.ConversationHandler.Pause)
+			r.Post("/{id}/resume", h.ConversationHandler.Resume)
 			r.Post("/{id}/close", h.ConversationHandler.Close)
 		})
 

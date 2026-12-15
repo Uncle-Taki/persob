@@ -103,6 +103,10 @@ func (r *TelegramSourceRepo) DeleteWorkspace(ctx context.Context, id uuid.UUID, 
 	if result.RowsAffected() == 0 {
 		return errors.New("source not found")
 	}
+	if _, err = tx.Exec(ctx, `UPDATE source_crawls SET status='cancelled',claim_token=NULL,lease_until=NULL,updated_at=NOW()
+ WHERE source_id=$1 AND status IN ('queued','running','waiting','paused')`, id); err != nil {
+		return err
+	}
 	if _, err = tx.Exec(ctx, `INSERT INTO audit_logs(actor_id,action,entity_type,entity_id,payload) SELECT $1,'source.assignments.clear_on_remove','telegram_source',$2,jsonb_build_object('buyer_ids',COALESCE(jsonb_agg(buyer_id),'[]'::jsonb)) FROM source_assignments WHERE source_id=$3`, actor.String(), id.String(), id); err != nil {
 		return err
 	}

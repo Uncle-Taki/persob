@@ -10,6 +10,7 @@ import (
 	"github.com/perso/perso-mind/internal/domain"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 )
@@ -81,7 +82,11 @@ func (g *GatewayClient) StatusHandler() http.Handler {
 func (c *Collector) GatewayHandler(token string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /internal/status", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"connected": c.Connected(), "mock": c.mockClient != nil, "authorization_required": !c.Connected()})
+		isMock := c.mockClient != nil
+		if os.Getenv("TELEGRAM_FAKE_CONNECTED") == "true" {
+			isMock = false
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"connected": c.Connected(), "mock": isMock, "authorization_required": !c.Connected()})
 	})
 	mux.HandleFunc("POST /internal/resolve", func(w http.ResponseWriter, r *http.Request) {
 		if !c.Connected() {

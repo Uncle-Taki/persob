@@ -72,7 +72,7 @@ func (r *InterestRepo) Delete(ctx context.Context, id uuid.UUID, userID uuid.UUI
 func (r *InterestRepo) ListByUserID(ctx context.Context, userID uuid.UUID) ([]domain.Interest, error) {
 	query := `
 		SELECT i.id, i.user_id, i.product_id, i.sell_enabled, i.buy_enabled, i.created_at, i.max_price_amount, i.min_quantity, i.preferred_city, i.required_attributes,
-		       p.name, p.brand, p.model, p.category
+		       p.name, p.brand, p.model, p.category, p.unit, p.pack_size
 		FROM interests i
 		JOIN products p ON i.product_id = p.id
 		WHERE i.user_id = $1
@@ -90,7 +90,7 @@ func (r *InterestRepo) ListByUserID(ctx context.Context, userID uuid.UUID) ([]do
 		var p domain.Product
 		if err := rows.Scan(
 			&item.ID, &item.UserID, &item.ProductID, &item.SellEnabled, &item.BuyEnabled, &item.CreatedAt,
-			&item.MaxPriceAmount, &item.MinQuantity, &item.PreferredCity, &item.RequiredAttributes, &p.Name, &p.Brand, &p.Model, &p.Category,
+			&item.MaxPriceAmount, &item.MinQuantity, &item.PreferredCity, &item.RequiredAttributes, &p.Name, &p.Brand, &p.Model, &p.Category, &p.Unit, &p.PackSize,
 		); err != nil {
 			return nil, fmt.Errorf("scan interest: %w", err)
 		}

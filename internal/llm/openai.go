@@ -26,7 +26,7 @@ type OpenAICompatibleProvider struct {
 	maxRetries int
 }
 
-func NewOpenAICompatibleProvider(baseURL, model, apiKey string, timeoutSecs, maxRetries int) *OpenAICompatibleProvider {
+func NewOpenAICompatibleProvider(baseURL, model, apiKey string, timeoutSecs, maxRetries int, network ...NetworkOptions) *OpenAICompatibleProvider {
 	if timeoutSecs <= 0 {
 		timeoutSecs = 15
 	}
@@ -37,7 +37,7 @@ func NewOpenAICompatibleProvider(baseURL, model, apiKey string, timeoutSecs, max
 		baseURL:    strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		model:      strings.TrimSpace(model),
 		apiKey:     apiKey,
-		httpClient: &http.Client{Timeout: time.Duration(timeoutSecs) * time.Second},
+		httpClient: newProviderHTTPClient(timeoutSecs, network...),
 		maxRetries: maxRetries,
 	}
 }

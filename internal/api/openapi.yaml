@@ -251,6 +251,28 @@ paths:
       security:
       - sessionCookie: []
         csrfToken: []
+    delete:
+      summary: Delete a catalog product and its bookmarks; retain offer text
+      operationId: deleteProduct
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '204':
+          description: Product deleted
+        '400':
+          description: Invalid product ID
+        '403':
+          description: Administrator access required
+        '404':
+          description: Product not found
+      security:
+      - sessionCookie: []
+        csrfToken: []
   /api/v1/products/{id}/statistics:
     get:
       summary: Get calculated price statistics and distribution for a product
@@ -276,6 +298,14 @@ paths:
           type: string
           format: uuid
       - name: brand
+        in: query
+        schema:
+          type: string
+      - name: category
+        in: query
+        schema:
+          type: string
+      - name: search
         in: query
         schema:
           type: string
@@ -333,6 +363,40 @@ paths:
       responses:
         '200':
           description: Offer details with score breakdown
+  /api/v1/offers/{id}/message:
+    get:
+      summary: Get raw source text for a currently accessible offer
+      operationId: getOfferMessage
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Current message and first-seen text when different; no sender metadata
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    $ref: '#/components/schemas/OfferMessage'
+        '401':
+          description: Sign in required
+        '404':
+          description: Offer inaccessible or source message unavailable
+        '410':
+          description: Source message deleted
+        '503':
+          description: Source message storage unavailable
+      security:
+      - sessionCookie: []
   /api/v1/conversations:
     get:
       summary: List conversation outreach workflows
@@ -408,6 +472,23 @@ paths:
       responses:
         '200':
           description: Conversation paused
+      security:
+      - sessionCookie: []
+        csrfToken: []
+  /api/v1/conversations/{id}/resume:
+    post:
+      summary: Resume a paused conversation
+      operationId: resumeConversation
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Conversation resumed
       security:
       - sessionCookie: []
         csrfToken: []
@@ -542,6 +623,220 @@ paths:
       responses:
         '200':
           description: Ingestion capabilities
+  /api/v1/sources/{id}/crawls:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    post:
+      summary: Start a persistent date-based source history crawl (administrators only)
+      operationId: createSourceCrawl
+      description: Collect from midnight Asia/Tehran on the Gregorian start_date through the server acceptance time. The end time remains fixed across retries.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [start_date]
+              properties:
+                start_date:
+                  type: string
+                  format: date
+                  pattern: '^\d{4}-\d{2}-\d{2}$'
+      responses:
+        '202':
+          description: Job persisted and queued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SourceCrawlResponse'
+        '400':
+          description: Invalid date or identifier
+        '401':
+          description: Session required
+        '403':
+          description: Administrator role or CSRF token required
+        '404':
+          description: Source or job not found in the workspace
+        '409':
+          description: An unfinished job exists, the source is inactive, or the transition is invalid
+      security:
+      - sessionCookie: []
+        csrfToken: []
+  /api/v1/sources/{id}/crawls/latest:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    get:
+      summary: Get the latest source history crawl (administrators only)
+      operationId: getLatestSourceCrawl
+      responses:
+        '200':
+          description: Latest job or an explicit null job when none exists
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    type: object
+                    required: [job]
+                    properties:
+                      job:
+                        nullable: true
+                        allOf:
+                        - $ref: '#/components/schemas/SourceCrawl'
+        '400':
+          description: Invalid date or identifier
+        '401':
+          description: Session required
+        '403':
+          description: Administrator role or CSRF token required
+        '404':
+          description: Source or job not found in the workspace
+        '409':
+          description: An unfinished job exists, the source is inactive, or the transition is invalid
+      security:
+      - sessionCookie: []
+  /api/v1/sources/{id}/crawls/{jobId}/pause:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    - name: jobId
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    post:
+      summary: Pause a source history crawl (administrators only)
+      operationId: pauseSourceCrawl
+      responses:
+        '200':
+          description: Updated persisted job; the original date range and checkpoint are preserved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SourceCrawlResponse'
+        '400':
+          description: Invalid date or identifier
+        '401':
+          description: Session required
+        '403':
+          description: Administrator role or CSRF token required
+        '404':
+          description: Source or job not found in the workspace
+        '409':
+          description: An unfinished job exists, the source is inactive, or the transition is invalid
+      security:
+      - sessionCookie: []
+        csrfToken: []
+  /api/v1/sources/{id}/crawls/{jobId}/resume:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    - name: jobId
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    post:
+      summary: Resume a source history crawl (administrators only)
+      operationId: resumeSourceCrawl
+      responses:
+        '200':
+          description: Updated persisted job; the original date range and checkpoint are preserved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SourceCrawlResponse'
+        '400':
+          description: Invalid date or identifier
+        '401':
+          description: Session required
+        '403':
+          description: Administrator role or CSRF token required
+        '404':
+          description: Source or job not found in the workspace
+        '409':
+          description: An unfinished job exists, the source is inactive, or the transition is invalid
+      security:
+      - sessionCookie: []
+        csrfToken: []
+  /api/v1/sources/{id}/crawls/{jobId}/cancel:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    - name: jobId
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    post:
+      summary: Cancel a source history crawl (administrators only)
+      operationId: cancelSourceCrawl
+      responses:
+        '200':
+          description: Updated persisted job; the original date range and checkpoint are preserved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SourceCrawlResponse'
+        '400':
+          description: Invalid date or identifier
+        '401':
+          description: Session required
+        '403':
+          description: Administrator role or CSRF token required
+        '404':
+          description: Source or job not found in the workspace
+        '409':
+          description: An unfinished job exists, the source is inactive, or the transition is invalid
+      security:
+      - sessionCookie: []
+        csrfToken: []
+  /api/v1/sources/{id}/crawls/{jobId}/retry:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    - name: jobId
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    post:
+      summary: Retry a source history crawl (administrators only)
+      operationId: retrySourceCrawl
+      responses:
+        '200':
+          description: Updated persisted job; the original date range and checkpoint are preserved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SourceCrawlResponse'
+        '400':
+          description: Invalid date or identifier
+        '401':
+          description: Session required
+        '403':
+          description: Administrator role or CSRF token required
+        '404':
+          description: Source or job not found in the workspace
+        '409':
+          description: An unfinished job exists, the source is inactive, or the transition is invalid
+      security:
+      - sessionCookie: []
+        csrfToken: []
   /api/v1/sources/{id}/status:
     put:
       summary: Update source ingestion status
@@ -923,10 +1218,10 @@ paths:
                   writeOnly: true
                 password: &id004
                   type: string
-                  minLength: 12
-                  maxLength: 72
+                  minLength: 8
+                  maxLength: 64
                   writeOnly: true
-                  description: 12–72 UTF-8 bytes enforced by backend
+                  description: 8–64 Unicode characters enforced by backend
               required:
               - current_password
               - password
@@ -1213,6 +1508,48 @@ paths:
       responses: *id006
 components:
   schemas:
+    SourceCrawlResponse:
+      type: object
+      required: [success, data]
+      properties:
+        success: {type: boolean}
+        data:
+          $ref: '#/components/schemas/SourceCrawl'
+    SourceCrawl:
+      type: object
+      required: [id, workspace_id, source_id, requested_by, start_at, end_at, status, offset_id, scanned, new_count, updated_count, skipped_count, oldest_at, attempts, available_at, created_at, updated_at, last_error]
+      properties:
+        id: {type: string, format: uuid}
+        workspace_id: {type: string, format: uuid}
+        source_id: {type: string, format: uuid}
+        requested_by: {type: string, format: uuid}
+        start_at: {type: string, format: date-time}
+        end_at: {type: string, format: date-time}
+        available_at: {type: string, format: date-time}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        status:
+          type: string
+          enum: [queued, running, paused, waiting, failed, completed, cancelled]
+        oldest_at: {type: string, format: date-time, nullable: true}
+        last_error: {type: string}
+        offset_id: {type: integer, format: int64, minimum: 0}
+        scanned: {type: integer, format: int64, minimum: 0}
+        new_count: {type: integer, format: int64, minimum: 0}
+        updated_count: {type: integer, format: int64, minimum: 0}
+        skipped_count: {type: integer, format: int64, minimum: 0}
+        attempts: {type: integer, format: int64, minimum: 0}
+    OfferMessage:
+      type: object
+      required: [text]
+      properties:
+        text:
+          type: string
+        original_text:
+          type: string
+        edited_at:
+          type: string
+          format: date-time
     ResolveSourceRequest:
       type: object
       required:
@@ -1421,6 +1758,13 @@ components:
         seller_city: *id007
         seller_area: *id007
         listing_status: *id007
+        price_basis:
+          type: string
+        pack_size:
+          type: integer
+          nullable: true
+        source:
+          $ref: '#/components/schemas/OfferSourceSummary'
         created_at: *id009
         updated_at: *id009
         product:
@@ -1437,6 +1781,29 @@ components:
           type: string
           format: uuid
           description: Legacy attribution only; newly ingested shared listings have no buyer owner.
+    OfferSourceSummary:
+      type: object
+      required:
+      - id
+      - title
+      - telegram_peer_id
+      - source_type
+      - access_type
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        username:
+          type: string
+        telegram_peer_id:
+          type: integer
+          format: int64
+        source_type:
+          type: string
+        access_type:
+          type: string
     ScoreBreakdown:
       type: object
       required:

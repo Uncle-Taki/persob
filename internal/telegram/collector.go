@@ -11,6 +11,7 @@ import (
 
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 	"github.com/perso/perso-mind/internal/config"
 	"github.com/perso/perso-mind/internal/domain"
 	"github.com/perso/perso-mind/internal/nlp"
@@ -22,6 +23,9 @@ import (
 var floodWaitRegex = regexp.MustCompile(`FLOOD_WAIT_(\d+)`)
 
 type Collector struct {
+	historyMu        sync.Mutex
+	historyNotBefore time.Time
+
 	retentionHandler func(context.Context) error
 
 	marketDB *postgres.DB
@@ -119,6 +123,7 @@ func (c *Collector) runMockLoop(ctx context.Context) error {
 	go c.runOutbox(ctx)
 	slog.Info("starting telegram mock collector loop")
 	_ = c.mockClient.Start(ctx)
+	go c.runHistoryCrawls(ctx)
 
 	// Emit synthetic initial demo marketplace message for verification
 	go func() {
@@ -172,7 +177,12 @@ func (c *Collector) runMTProtoLoop(ctx context.Context) error {
 	dispatcher.OnDeleteChannelMessages(func(ctx context.Context, e tg.Entities, u *tg.UpdateDeleteChannelMessages) error {
 		return c.deleteMessages(ctx, -1000000000000-u.ChannelID, u.Messages)
 	})
+	resolver, err := telegramProxyResolver(c.cfg.TelegramProxyURL)
+	if err != nil {
+		return err
+	}
 	opts := telegram.Options{
+		Resolver:       resolver,
 		SessionStorage: c.sessionStorage,
 		UpdateHandler:  dispatcher,
 	}
@@ -202,6 +212,7 @@ func (c *Collector) runMTProtoLoop(ctx context.Context) error {
 		c.mu.Unlock()
 		defer func() { c.mu.Lock(); c.authorized = false; c.mu.Unlock() }()
 		go c.syncSources(runCtx)
+		go c.runHistoryCrawls(runCtx)
 		go c.maintainRetention(runCtx)
 		go c.runOutbox(runCtx)
 		slog.Info("telegram client authorized successfully and listening for updates")
@@ -212,8 +223,12 @@ func (c *Collector) runMTProtoLoop(ctx context.Context) error {
 
 func (c *Collector) handleTelegramMessageClass(ctx context.Context, e tg.Entities, msgClass tg.MessageClass, isEdit bool) error {
 	msg, ok := msgClass.(*tg.Message)
-	if !ok || msg.Out {
-		// Ignore non-standard messages or outgoing messages
+	if !ok {
+		return nil
+	}
+	if msg.Out && !allowOutgoingSourceMessage(c.cfg.Environment, msg.PeerID) {
+		// Development permits self-authored source fixtures, but never routes
+		// outgoing private messages back into the seller reply handler.
 		return nil
 	}
 
@@ -317,7 +332,24 @@ func (c *Collector) handleTelegramMessageClass(ctx context.Context, e tg.Entitie
 	return nil
 }
 
+func allowOutgoingSourceMessage(environment string, peer tg.PeerClass) bool {
+	if environment != "development" {
+		return false
+	}
+	switch peer.(type) {
+	case *tg.PeerChat, *tg.PeerChannel:
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *Collector) processIncomingMessage(ctx context.Context, msg *domain.TelegramMessage) error {
+	_, err := c.processIncomingMessageWithOutcome(ctx, msg)
+	return err
+}
+
+func (c *Collector) processIncomingMessageWithOutcome(ctx context.Context, msg *domain.TelegramMessage) (domain.IngestOutcome, error) {
 
 	// The normalized registry takes precedence, including pauses. Fall back only
 	// for peers which have no normalized source configuration.
@@ -326,17 +358,17 @@ func (c *Collector) processIncomingMessage(ctx context.Context, msg *domain.Tele
 	if c.telegramSourceRepo != nil {
 		configured, monitored, err = c.telegramSourceRepo.PeerMonitoringStatus(ctx, msg.TelegramChatID)
 		if err != nil {
-			return fmt.Errorf("check normalized source: %w", err)
+			return "", fmt.Errorf("check normalized source: %w", err)
 		}
 	}
 	if !configured && c.watchSourceRepo != nil {
 		monitored, err = c.watchSourceRepo.IsChatMonitored(ctx, msg.TelegramChatID)
 		if err != nil {
-			return fmt.Errorf("check legacy source: %w", err)
+			return "", fmt.Errorf("check legacy source: %w", err)
 		}
 	}
 	if !monitored && (configured || c.mockClient == nil) {
-		return nil
+		return domain.IngestUnchanged, nil
 	}
 
 	// Bind raw provenance to the exact registered peer. Parent channel grants
@@ -346,7 +378,7 @@ func (c *Collector) processIncomingMessage(ctx context.Context, msg *domain.Tele
 	if c.telegramSourceRepo != nil {
 		sourceID, err := c.telegramSourceRepo.SourceForPeer(ctx, msg.TelegramChatID)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if sourceID != nil {
 			msg.SourceID = sourceID.String()
@@ -356,28 +388,21 @@ func (c *Collector) processIncomingMessage(ctx context.Context, msg *domain.Tele
 	msg.NormalizedText = nlp.Normalize(msg.MessageText)
 
 	// 3. Upsert into MongoDB raw messages collection (idempotent, original text preserved)
-	if err := c.messagesRepo.UpsertMessage(ctx, msg); err != nil {
-		slog.Error("failed to upsert raw telegram message into mongodb", "error", err)
-		return err
-	}
-
-	// 4. Publish to Redis Stream for worker processing
-	streamID, err := c.producer.PublishMessage(ctx, msg)
+	outcome, err := c.messagesRepo.UpsertMessageWithOutcome(ctx, msg)
 	if err != nil {
-		slog.Error("failed to publish message to redis stream", "error", err)
-		return err
+		slog.Error("failed to upsert raw telegram message into mongodb", "error", err)
+		return "", err
 	}
-
-	if err := c.messagesRepo.MarkDispatched(ctx, msg); err != nil {
-		return err
+	if outcome == domain.IngestInserted || outcome == domain.IngestUpdated {
+		if _, err = c.producer.PublishMessage(ctx, msg); err != nil {
+			return "", err
+		}
+		if err = c.messagesRepo.MarkDispatched(ctx, msg); err != nil {
+			return "", err
+		}
 	}
-	slog.Info("ingested telegram message successfully",
-		"chat_id", msg.TelegramChatID,
-		"msg_id", msg.TelegramMessageID,
-		"stream_id", streamID,
-	)
+	return outcome, nil
 
-	return nil
 }
 
 func extractPeerID(peer tg.PeerClass) int64 {
@@ -410,6 +435,16 @@ func extractPeerType(peer tg.PeerClass) string {
 func HandleFloodWait(ctx context.Context, err error) (bool, error) {
 	if err == nil {
 		return false, nil
+	}
+	if wait, ok := tgerr.AsFloodWait(err); ok {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return true, ctx.Err()
+		case <-timer.C:
+			return true, nil
+		}
 	}
 	m := floodWaitRegex.FindStringSubmatch(err.Error())
 	if len(m) > 1 {

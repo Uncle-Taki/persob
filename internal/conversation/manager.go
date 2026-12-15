@@ -110,6 +110,36 @@ func (m *Manager) approve(ctx context.Context, id, actor uuid.UUID, administrato
 func (m *Manager) Pause(ctx context.Context, id uuid.UUID) error {
 	return m.setState(ctx, id, domain.ConvStatePaused)
 }
+func (m *Manager) Resume(ctx context.Context, id uuid.UUID) (*domain.Conversation, error) {
+	c, err := m.pgConvRepo.GetByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if c == nil {
+		return nil, fmt.Errorf("conversation not found")
+	}
+	if c.State != domain.ConvStatePaused {
+		return nil, fmt.Errorf("only paused conversations can be resumed")
+	}
+	var target domain.ConversationState
+	if c.ApprovedAt == nil {
+		target = domain.ConvStateAwaitingApproval
+	} else if !c.ConsentGranted {
+		target = domain.ConvStateAwaitingConsent
+	} else if c.QuestionsAskedCount > 0 {
+		target = domain.ConvStateWaitingForReply
+	} else {
+		target = domain.ConvStateActive
+	}
+	if err = Transition(c.State, target); err != nil {
+		return nil, err
+	}
+	c.State = target
+	if err = m.pgConvRepo.SaveProgress(ctx, c, ""); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
 func (m *Manager) Close(ctx context.Context, id uuid.UUID) error {
 	return m.setState(ctx, id, domain.ConvStateCompleted)
 }

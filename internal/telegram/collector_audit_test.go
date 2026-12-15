@@ -100,6 +100,37 @@ func TestNormalizedSourceIngestionAndPause(t *testing.T) {
 	if checkpoint.LastMessageID != 8 {
 		t.Fatal("checkpoint not advanced after persistence")
 	}
+	// Repeated history and live overlap must not reset worker state or
+	// republish an unchanged revision. An edit still goes through once.
+	if err := mr.UpdateProcessingStatus(ctx, source.TelegramPeerID, 8, domain.ProcessingStatusProcessed); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.handleTelegramMessageClass(ctx, tg.Entities{}, msg, false); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := rc.Rdb.XLen(ctx, key).Result(); err != nil || n != 1 {
+		t.Fatalf("unchanged message republished: count=%d err=%v", n, err)
+	}
+	unchanged, err := mr.GetByChatAndMessageID(ctx, source.TelegramPeerID, 8)
+	if err != nil || unchanged.ProcessingStatus != domain.ProcessingStatusProcessed {
+		t.Fatalf("duplicate reset processing: %+v err=%v", unchanged, err)
+	}
+	edit := *msg
+	edit.Message = "edited fixture"
+	edit.EditDate = msg.Date + 1
+	if _, err := c.ingestCrawlMessage(ctx, source, tg.Entities{}, &edit); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.handleTelegramMessageClass(ctx, tg.Entities{}, msg, false); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := rc.Rdb.XLen(ctx, key).Result(); err != nil || n != 2 {
+		t.Fatalf("edit or stale revision dispatched incorrectly: count=%d err=%v", n, err)
+	}
+	latest, err := mr.GetByChatAndMessageID(ctx, source.TelegramPeerID, 8)
+	if err != nil || latest.MessageText != edit.Message {
+		t.Fatalf("old history replaced newer live edit: %+v err=%v", latest, err)
+	}
 	legacy := &domain.WatchSource{UserID: owner, TelegramChatID: source.TelegramPeerID, Title: "legacy fixture", SourceType: "channel", BuyEnabled: true, MonitoringStatus: domain.MonitoringStatusActive}
 	if err = wr.Create(ctx, legacy); err != nil {
 		t.Fatal(err)
