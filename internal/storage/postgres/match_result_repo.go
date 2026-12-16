@@ -104,7 +104,12 @@ func (r *MatchResultRepo) ListByUserID(ctx context.Context, userID uuid.UUID, li
 		FROM offer_match_results m
 		JOIN offers o ON o.id = m.offer_id
 		JOIN source_assignments sa ON sa.workspace_id=o.workspace_id AND sa.source_id=o.source_id AND sa.buyer_id=m.user_id
-		WHERE m.user_id = $1
+		JOIN telegram_sources ts ON ts.workspace_id=o.workspace_id AND ts.id=o.source_id
+		JOIN interests i ON i.id=m.interest_id AND i.user_id=m.user_id AND i.product_id=o.product_id
+		WHERE m.user_id = $1 AND i.buy_enabled AND ts.is_active AND ts.deleted_at IS NULL AND ts.ingestion_status='active'
+		  AND o.listing_status='active'
+		  AND (o.expiration_date IS NULL OR o.expiration_date>NOW())
+		  AND (o.listing_expires_at IS NULL OR o.listing_expires_at>NOW())
 		ORDER BY m.created_at DESC
 		LIMIT $2 OFFSET $3
 	`

@@ -164,13 +164,7 @@ func (p *OpenAICompatibleProvider) complete(ctx context.Context, messages []open
 				}
 				return parsed.Choices[0].Message.Content, parsed.Usage, nil
 			} else {
-				var parsed openAIResponse
-				_ = json.Unmarshal(responseBody, &parsed)
-				message := fmt.Sprintf("status %d", resp.StatusCode)
-				if parsed.Error != nil && parsed.Error.Message != "" {
-					message = parsed.Error.Message
-				}
-				lastErr = errors.New(message)
+				lastErr = fmt.Errorf("provider returned HTTP status %d", resp.StatusCode)
 				if resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
 					return "", TokenUsage{}, lastErr
 				}

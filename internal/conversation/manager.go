@@ -18,6 +18,11 @@ import (
 
 var optOutRegex = regexp.MustCompile(`(?i)(مزاحم نشو|پیام نده|لغو|بلاک|نمیخوام|دیگه نپرس|استپ|\bstop\b)`)
 
+// IsSellerStop recognizes an explicit request to stop receiving messages.
+func IsSellerStop(text string) bool {
+	return optOutRegex.MatchString(nlp.CleanSearchKey(text))
+}
+
 type Manager struct {
 	cfg            *config.Config
 	pgConvRepo     *postgres.ConversationRepo
@@ -151,6 +156,9 @@ func (m *Manager) setState(ctx context.Context, id uuid.UUID, state domain.Conve
 	if c == nil {
 		return fmt.Errorf("conversation not found")
 	}
+	if state == domain.ConvStateCompleted && c.State == domain.ConvStateAwaitingConsent {
+		state = domain.ConvStateDeclined
+	}
 	if err = Transition(c.State, state); err != nil {
 		return err
 	}
@@ -168,7 +176,7 @@ func (m *Manager) HandleIncomingSellerMessage(ctx context.Context, id uuid.UUID,
 	if c.CollectedData == nil {
 		c.CollectedData = map[string]any{}
 	}
-	if optOutRegex.MatchString(nlp.CleanSearchKey(text)) {
+	if IsSellerStop(text) {
 		c.State = domain.ConvStateOptedOut
 		if m.sellerRepo != nil {
 			if err = m.sellerRepo.SetOptOut(ctx, c.SellerID, true); err != nil {

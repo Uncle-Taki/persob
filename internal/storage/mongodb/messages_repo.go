@@ -153,6 +153,16 @@ func (r *MessagesRepo) GetByChatAndMessageID(ctx context.Context, chatID, messag
 	return &msg, nil
 }
 
+// UpdateRevisionProcessingStatus leaves newer revisions pending when old jobs finish.
+func (r *MessagesRepo) UpdateRevisionProcessingStatus(ctx context.Context, msg *domain.TelegramMessage, status domain.ProcessingStatus) error {
+	_, err := r.coll.UpdateOne(ctx, bson.M{
+		"telegram_chat_id":    msg.TelegramChatID,
+		"telegram_message_id": msg.TelegramMessageID,
+		"dispatch_hash":       domain.RevisionKey(msg),
+	}, bson.M{"$set": bson.M{"processing_status": status}})
+	return err
+}
+
 func (r *MessagesRepo) UpdateProcessingStatus(ctx context.Context, chatID, messageID int64, status domain.ProcessingStatus) error {
 	filter := bson.M{
 		"telegram_chat_id":    chatID,

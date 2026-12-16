@@ -303,14 +303,41 @@ func (r *TelegramSourceRepo) PeerMonitoringStatus(ctx context.Context, peerID in
 	return
 }
 
-func (r *TelegramSourceRepo) HistoryCheckpoint(ctx context.Context, id uuid.UUID) (int64, error) {
-	var n int64
-	err := r.db.Pool.QueryRow(ctx, `SELECT history_message_id FROM telegram_sources WHERE id=$1`, id).Scan(&n)
-	return n, err
+type HistoryScan struct {
+	Checkpoint int64
+	Offset     int
+	Newest     int64
 }
-func (r *TelegramSourceRepo) CompleteHistoryScan(ctx context.Context, id uuid.UUID, last int64) error {
-	_, err := r.db.Pool.Exec(ctx, `UPDATE telegram_sources SET history_message_id=GREATEST(history_message_id,$2),last_message_id=GREATEST(last_message_id,$2),last_synced_at=NOW() WHERE id=$1`, id, last)
-	return err
+
+func (r *TelegramSourceRepo) LoadHistoryScan(ctx context.Context, id uuid.UUID) (HistoryScan, error) {
+	var scan HistoryScan
+	err := r.db.Pool.QueryRow(ctx, `
+		SELECT history_message_id, history_scan_offset, history_scan_newest
+		FROM telegram_sources WHERE id=$1
+	`, id).Scan(&scan.Checkpoint, &scan.Offset, &scan.Newest)
+	return scan, err
+}
+
+// SaveHistoryScan records covered progress without advancing the checkpoint
+// until the previous boundary or the end of accessible history is reached.
+func (r *TelegramSourceRepo) SaveHistoryScan(ctx context.Context, id uuid.UUID, previous HistoryScan, offset int, newest int64, complete bool) error {
+	tag, err := r.db.Pool.Exec(ctx, `
+		UPDATE telegram_sources
+		SET history_scan_offset=CASE WHEN $7 THEN 0 ELSE $5 END,
+		    history_scan_newest=CASE WHEN $7 THEN 0 ELSE $6 END,
+		    history_message_id=CASE WHEN $7 THEN GREATEST(history_message_id,$6) ELSE history_message_id END,
+		    last_message_id=CASE WHEN $7 THEN GREATEST(last_message_id,$6) ELSE last_message_id END,
+		    last_synced_at=CASE WHEN $7 THEN NOW() ELSE last_synced_at END
+		WHERE id=$1 AND history_message_id=$2 AND history_scan_offset=$3 AND history_scan_newest=$4
+		  AND is_active AND deleted_at IS NULL AND ingestion_status='active'
+	`, id, previous.Checkpoint, previous.Offset, previous.Newest, offset, newest, complete)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("history checkpoint or source changed")
+	}
+	return nil
 }
 
 func (r *TelegramSourceRepo) AllowExternalProcessing(ctx context.Context, id string, owner uuid.UUID) (bool, error) {

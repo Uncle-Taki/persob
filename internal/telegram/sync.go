@@ -42,13 +42,14 @@ func (c *Collector) syncSource(ctx context.Context, s *domain.TelegramSource) er
 		return ErrResolverUnavailable
 	}
 	peer := sourceInputPeer(s)
-	checkpoint, err := c.telegramSourceRepo.HistoryCheckpoint(ctx, s.ID)
+	scan, err := c.telegramSourceRepo.LoadHistoryScan(ctx, s.ID)
 	if err != nil {
 		return err
 	}
-	offset := 0
+	checkpoint := scan.Checkpoint
+	offset := scan.Offset
 	seen := 0
-	newest := checkpoint
+	newest := max(checkpoint, scan.Newest)
 	complete := false
 	for seen < c.cfg.TelegramBackfillLimit {
 		batch, err := c.getHistory(ctx, &tg.MessagesGetHistoryRequest{Peer: peer, OffsetID: offset, Limit: min(100, c.cfg.TelegramBackfillLimit-seen)})
@@ -95,21 +96,23 @@ func (c *Collector) syncSource(ctx context.Context, s *domain.TelegramSource) er
 				}
 			}
 		}
-		for _, v := range list {
-			if msg, ok := v.(*tg.Message); ok {
-				if offset == 0 || msg.ID < offset {
-					offset = msg.ID
-				}
+		nextOffset := offset
+		for _, message := range list {
+			id := message.GetID()
+			if id > 0 && (nextOffset == 0 || id < nextOffset) {
+				nextOffset = id
 			}
 		}
+		if nextOffset == 0 || nextOffset == offset {
+			return fmt.Errorf("history page did not advance; cursor preserved")
+		}
+		offset = nextOffset
 		seen += len(list)
-		if len(list) < 100 || (checkpoint > 0 && int64(offset) <= checkpoint) {
+		if checkpoint > 0 && int64(offset) <= checkpoint {
 			complete = true
 			break
 		}
 	}
-	if !complete && checkpoint > 0 {
-		return fmt.Errorf("history gap exceeds configured backfill limit; cursor preserved")
-	}
-	return c.telegramSourceRepo.CompleteHistoryScan(ctx, s.ID, newest)
+	// The first configured scan establishes a bounded bootstrap horizon.
+	return c.telegramSourceRepo.SaveHistoryScan(ctx, s.ID, scan, offset, newest, complete || checkpoint == 0)
 }

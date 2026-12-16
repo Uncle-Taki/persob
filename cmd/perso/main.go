@@ -212,18 +212,30 @@ func main() {
 			os.Exit(1)
 		}
 		collector.SetReplyHandler(func(ctx context.Context, msg *tg.Message) error {
-			seller := int64(0)
-			if p, ok := msg.FromID.(*tg.PeerUser); ok {
-				seller = p.UserID
-			}
-			if seller == 0 {
+			peer, ok := msg.PeerID.(*tg.PeerUser)
+			if !ok || msg.Out || peer.UserID <= 0 {
 				return nil
 			}
-			conv, err := convRepo.FindActiveBySeller(ctx, seller)
+			if msg.FromID != nil {
+				sender, ok := msg.FromID.(*tg.PeerUser)
+				if !ok || sender.UserID != peer.UserID {
+					return nil
+				}
+			}
+			seller := peer.UserID
+			if conversation.IsSellerStop(msg.Message) {
+				return sellerProfileRepo.SetOptOut(ctx, seller, true)
+			}
+			header, _ := msg.ReplyTo.(*tg.MessageReplyHeader)
+			if header == nil || header.ReplyToMsgID <= 0 || header.ReplyToPeerID != nil {
+				return nil
+			}
+			replyID := int64(header.ReplyToMsgID)
+			conv, err := convRepo.FindBySentPrompt(ctx, seller, replyID)
 			if err != nil || conv == nil {
 				return err
 			}
-			_, err = convManager.HandleIncomingSellerMessage(postgres.WithInbound(ctx, seller, int64(msg.ID), msg.Message), conv.ID, msg.Message)
+			_, err = convManager.HandleIncomingSellerMessage(postgres.WithPromptReply(ctx, seller, int64(msg.ID), replyID, msg.Message), conv.ID, msg.Message)
 			return err
 		})
 		collector.SetMarketplaceRepo(pgDB)

@@ -76,7 +76,7 @@ func TestCovMigrateFreshAndIdempotent(t *testing.T) {
 	if err := db.Pool.QueryRow(context.Background(), "SELECT COUNT(*) FROM schema_migrations").Scan(&n); err != nil {
 		t.Fatalf("count migrations: %v", err)
 	}
-	if n != 8 {
+	if n != 9 {
 		t.Fatalf("expected 8 applied migrations, got %d", n)
 	}
 	// Re-run must be a no-op that succeeds.
@@ -86,8 +86,8 @@ func TestCovMigrateFreshAndIdempotent(t *testing.T) {
 	if err := db.Pool.QueryRow(context.Background(), "SELECT COUNT(*) FROM schema_migrations").Scan(&n); err != nil {
 		t.Fatalf("recount migrations: %v", err)
 	}
-	if n != 8 {
-		t.Fatalf("re-run changed applied migration count to %d, want 8", n)
+	if n != 9 {
+		t.Fatalf("re-run changed applied migration count to %d, want 9", n)
 	}
 	var hasOffers bool
 	if err := db.Pool.QueryRow(context.Background(), "SELECT to_regclass('offers') IS NOT NULL").Scan(&hasOffers); err != nil {

@@ -40,3 +40,28 @@ func TestInterestMatchesOfferNormalizesRialAndCity(t *testing.T) {
 }
 
 func ptr[T any](value T) *T { return &value }
+
+func TestInterestRequiresAttributesAndExactRialLimit(t *testing.T) {
+	interest := domain.Interest{
+		BuyEnabled:         true,
+		MaxPriceAmount:     ptr(int64(100)),
+		RequiredAttributes: []byte(`{"manufacturer":"A"}`),
+	}
+	offer := domain.Offer{Manufacturer: "A", PriceAmount: ptr(int64(1000)), PriceCurrency: domain.CurrencyRial}
+	if !InterestMatchesOffer(interest, &offer) {
+		t.Fatal("expected exact price and manufacturer to match")
+	}
+	offer.PriceAmount = ptr(int64(1001))
+	if InterestMatchesOffer(interest, &offer) {
+		t.Fatal("one rial above the limit must exclude the offer")
+	}
+	offer.PriceAmount = ptr(int64(1000))
+	offer.Manufacturer = "B"
+	if InterestMatchesOffer(interest, &offer) {
+		t.Fatal("different manufacturer must exclude the offer")
+	}
+	interest.RequiredAttributes = []byte(`{"unsupported":"B"}`)
+	if InterestMatchesOffer(interest, &offer) {
+		t.Fatal("unknown requirement must be held out of matching")
+	}
+}

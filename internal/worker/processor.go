@@ -104,7 +104,7 @@ func (p *MessageProcessor) ProcessStreamMessage(ctx context.Context, msgID strin
 		if err := p.offerRepo.RetireMissing(ctx, fmt.Sprintf("%d_%d", msg.TelegramChatID, msg.TelegramMessageID), revision, []string{}); err != nil {
 			return err
 		}
-		return p.messagesRepo.UpdateProcessingStatus(ctx, msg.TelegramChatID, msg.TelegramMessageID, domain.ProcessingStatusProcessed)
+		return p.messagesRepo.UpdateRevisionProcessingStatus(ctx, msg, domain.ProcessingStatusProcessed)
 	}
 
 	// 2. Perform deterministic classification and extraction
@@ -129,18 +129,16 @@ func (p *MessageProcessor) ProcessStreamMessage(ctx context.Context, msgID strin
 		slog.Debug("invoking llm extraction provider for message", "chat_id", msg.TelegramChatID, "msg_id", msg.TelegramMessageID)
 		llmResp, llmErr := p.llmProvider.ExtractMarketplaceInfo(ctx, msg.MessageText)
 		if llmErr != nil {
-			slog.Warn("llm extraction failed, falling back to deterministic extraction", "error", llmErr)
+			slog.Warn("llm extraction failed, falling back to deterministic extraction", "provider", p.llmProvider.Name())
 		} else {
 			extracted = llm.MergeDeterministicAndLLM(extracted, llmResp)
 
-			// Persist raw LLM extraction in MongoDB
+			// Keep the structured result without duplicating raw provider payloads.
 			if p.llmExtractionsRepo != nil {
 				llmExt := &domain.LLMExtraction{
-					MessageID:   fmt.Sprintf("%d_%d", msg.TelegramChatID, msg.TelegramMessageID),
-					RawPrompt:   msg.MessageText,
-					RawResponse: llmResp.RawAnalysis,
-					ModelName:   p.llmProvider.Name(),
-					CreatedAt:   time.Now().UTC(),
+					MessageID: fmt.Sprintf("%d_%d", msg.TelegramChatID, msg.TelegramMessageID),
+					ModelName: p.llmProvider.Name(),
+					CreatedAt: time.Now().UTC(),
 				}
 				for _, prod := range llmResp.Products {
 					llmExt.ExtractedProducts = append(llmExt.ExtractedProducts, domain.ExtractedProduct{
@@ -183,7 +181,7 @@ func (p *MessageProcessor) ProcessStreamMessage(ctx context.Context, msgID strin
 	if extracted.Classification == domain.ClassificationSeller && len(extracted.ExtractedProducts) > 0 {
 		if err := p.handleSellerAdvertisement(ctx, msg, extracted); err != nil {
 			slog.Error("error handling seller advertisement", "error", err)
-			_ = p.messagesRepo.UpdateProcessingStatus(ctx, msg.TelegramChatID, msg.TelegramMessageID, domain.ProcessingStatusFailed)
+			_ = p.messagesRepo.UpdateRevisionProcessingStatus(ctx, msg, domain.ProcessingStatusFailed)
 			return err
 		}
 	} else if extracted.Classification == domain.ClassificationBuyer {
@@ -191,7 +189,7 @@ func (p *MessageProcessor) ProcessStreamMessage(ctx context.Context, msgID strin
 			"chat_id", msg.TelegramChatID, "msg_id", msg.TelegramMessageID)
 	}
 
-	if extracted.Classification != domain.ClassificationSeller {
+	if extracted.Classification != domain.ClassificationSeller || len(extracted.ExtractedProducts) == 0 {
 		revision := msg.MessageDate
 		if msg.EditedDate != nil {
 			revision = *msg.EditedDate
@@ -201,7 +199,7 @@ func (p *MessageProcessor) ProcessStreamMessage(ctx context.Context, msgID strin
 		}
 	}
 	// 6. Mark processing status as processed in MongoDB
-	return p.messagesRepo.UpdateProcessingStatus(ctx, msg.TelegramChatID, msg.TelegramMessageID, domain.ProcessingStatusProcessed)
+	return p.messagesRepo.UpdateRevisionProcessingStatus(ctx, msg, domain.ProcessingStatusProcessed)
 }
 
 func (p *MessageProcessor) handleSellerAdvertisement(

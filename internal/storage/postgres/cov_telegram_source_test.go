@@ -424,62 +424,35 @@ func TestCovTelegramSourceHistoryCheckpoint(t *testing.T) {
 	db := covDB(t, true)
 	ctx := context.Background()
 	repo := postgres.NewTelegramSourceRepo(db)
-	s := covTelegramSource(t, db, uuid.New(), covBuyerID, -10001, "History")
+	source := covTelegramSource(t, db, uuid.New(), covBuyerID, -10001, "History")
 
-	n, err := repo.HistoryCheckpoint(ctx, s.ID)
-	if err != nil {
+	initial, err := repo.LoadHistoryScan(ctx, source.ID)
+	if err != nil || initial.Checkpoint != 0 {
+		t.Fatalf("new scan: %+v, %v", initial, err)
+	}
+	if err := repo.SaveHistoryScan(ctx, source.ID, initial, 10, 50, true); err != nil {
 		t.Fatal(err)
 	}
-	if n != 0 {
-		t.Fatalf("expected 0 checkpoint, got %d", n)
+	baseline, err := repo.LoadHistoryScan(ctx, source.ID)
+	if err != nil || baseline.Checkpoint != 50 || baseline.Offset != 0 {
+		t.Fatalf("bootstrap: %+v, %v", baseline, err)
 	}
-
-	// Advance.
-	if err := repo.CompleteHistoryScan(ctx, s.ID, 50); err != nil {
-		t.Fatalf("advance: %v", err)
-	}
-	n, err = repo.HistoryCheckpoint(ctx, s.ID)
-	if err != nil {
+	if err := repo.SaveHistoryScan(ctx, source.ID, baseline, 111, 160, false); err != nil {
 		t.Fatal(err)
 	}
-	if n != 50 {
-		t.Fatalf("expected 50, got %d", n)
+	resumed, err := repo.LoadHistoryScan(ctx, source.ID)
+	if err != nil || resumed.Checkpoint != 50 || resumed.Offset != 111 || resumed.Newest != 160 {
+		t.Fatalf("bounded scan discarded progress or advanced early: %+v, %v", resumed, err)
 	}
-	got, err := repo.GetByID(ctx, s.ID)
-	if err != nil {
+	if err := repo.SaveHistoryScan(ctx, source.ID, baseline, 50, 170, true); err == nil {
+		t.Fatal("stale scan replaced persisted progress")
+	}
+	if err := repo.SaveHistoryScan(ctx, source.ID, resumed, 50, 160, true); err != nil {
 		t.Fatal(err)
 	}
-	if got.LastMessageID != 50 {
-		t.Fatalf("last_message_id not advanced: %+v", got)
-	}
-	// Lower value must not regress.
-	if err := repo.CompleteHistoryScan(ctx, s.ID, 40); err != nil {
-		t.Fatalf("regress attempt: %v", err)
-	}
-	n, err = repo.HistoryCheckpoint(ctx, s.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n != 50 {
-		t.Fatalf("checkpoint regressed: %d", n)
-	}
-}
-
-func TestCovTelegramSourceHistoryCheckpointMissingRow(t *testing.T) {
-	db := covDB(t, true)
-	_, err := postgres.NewTelegramSourceRepo(db).HistoryCheckpoint(context.Background(), uuid.New())
-	if err == nil {
-		t.Fatal("expected no-rows error for missing source")
-	}
-}
-
-func TestCovTelegramSourceCompleteHistoryScanError(t *testing.T) {
-	db := covDB(t, true)
-	if _, err := db.Pool.Exec(context.Background(), "DROP TABLE telegram_sources CASCADE"); err != nil {
-		t.Fatal(err)
-	}
-	if err := postgres.NewTelegramSourceRepo(db).CompleteHistoryScan(context.Background(), uuid.New(), 1); err == nil {
-		t.Fatal("expected error")
+	final, err := repo.LoadHistoryScan(ctx, source.ID)
+	if err != nil || final.Checkpoint != 160 || final.Offset != 0 || final.Newest != 0 {
+		t.Fatalf("completed scan: %+v, %v", final, err)
 	}
 }
 

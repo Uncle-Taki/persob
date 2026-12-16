@@ -3,9 +3,13 @@ package telegram
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"github.com/google/uuid"
 	"github.com/gotd/td/tg"
+	"github.com/jackc/pgx/v5"
+	"github.com/perso/perso-mind/internal/domain"
+	"github.com/perso/perso-mind/internal/policy"
 	"github.com/perso/perso-mind/internal/storage/postgres"
 	"log/slog"
 	"strconv"
@@ -72,27 +76,67 @@ func (c *Collector) dispatchOne(ctx context.Context) error {
 	var id, conversation uuid.UUID
 	var seller int64
 	var text string
-	err = tx.QueryRow(callCtx, `SELECT id,conversation_id,seller_id,text FROM outbound_messages WHERE status IN ('queued','failed') AND attempts<3 AND available_at<=NOW() ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT 1`).Scan(&id, &conversation, &seller, &text)
+	// Claim the conversation before its queue row, as cancellation does.
+	err = tx.QueryRow(callCtx, `
+		SELECT m.id,m.conversation_id,m.seller_id,m.text
+		FROM outbound_messages m JOIN conversations c ON c.id=m.conversation_id
+		WHERE m.status IN ('queued','failed') AND m.attempts<3
+		  AND m.available_at<=NOW() AND c.state<>'PAUSED'
+		ORDER BY m.created_at,m.id FOR UPDATE OF c SKIP LOCKED LIMIT 1
+	`).Scan(&id, &conversation, &seller, &text)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
 	if err != nil {
-		if err.Error() == "no rows in result set" {
-			return nil
-		}
+		return err
+	}
+	var ready bool
+	err = tx.QueryRow(callCtx, `
+		SELECT status IN ('queued','failed') AND attempts<3 AND available_at<=NOW()
+		FROM outbound_messages WHERE id=$1 FOR UPDATE
+	`, id).Scan(&ready)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !ready) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
 	var eligible bool
 	err = tx.QueryRow(callCtx, `SELECT c.state IN ('AWAITING_CONSENT','WAITING_FOR_REPLY','ACTIVE') AND c.approved_at IS NOT NULL
- AND NOT COALESCE(sp.opted_out,false)
+ AND NOT COALESCE(sp.opted_out,false) AND (sp.cooldown_until IS NULL OR sp.cooldown_until<=NOW())
  AND EXISTS(SELECT 1 FROM users u WHERE u.id=c.owner_id AND u.active=true AND u.role='buyer')
  AND EXISTS(SELECT 1 FROM interests i WHERE i.user_id=c.owner_id AND i.product_id=c.product_id AND i.buy_enabled=true)
  AND EXISTS(
    SELECT 1 FROM offers o
    JOIN telegram_sources ts ON ts.id=o.source_id AND ts.workspace_id=o.workspace_id
    JOIN source_assignments sa ON sa.workspace_id=o.workspace_id AND sa.source_id=o.source_id AND sa.buyer_id=c.owner_id
-   WHERE o.id=c.offer_id AND ts.is_active=true AND ts.deleted_at IS NULL AND ts.ingestion_status='active'
+   WHERE o.id=c.offer_id AND o.seller_id=c.seller_id AND o.source_revision_at<=c.approved_at
+     AND o.listing_status='active' AND (o.expiration_date IS NULL OR o.expiration_date>NOW())
+     AND (o.listing_expires_at IS NULL OR o.listing_expires_at>NOW()) AND ts.is_active=true AND ts.deleted_at IS NULL AND ts.ingestion_status='active'
  )
  FROM conversations c LEFT JOIN seller_profiles sp ON sp.seller_id=c.seller_id WHERE c.id=$1 FOR UPDATE OF c`, conversation).Scan(&eligible)
 	if err != nil {
 		return err
+	}
+	if eligible {
+		var interest domain.Interest
+		var offer domain.Offer
+		err = tx.QueryRow(callCtx, `
+			SELECT i.buy_enabled,i.max_price_amount,i.min_quantity,COALESCE(i.preferred_city,''),i.required_attributes,
+			       o.price_amount,o.price_currency,COALESCE(o.quantity,0),COALESCE(o.seller_city,''),
+			       COALESCE(o.brand,''),COALESCE(o.model,''),COALESCE(o.manufacturer,''),COALESCE(o.condition,'')
+			FROM conversations c
+			JOIN interests i ON i.user_id=c.owner_id AND i.product_id=c.product_id
+			JOIN offers o ON o.id=c.offer_id
+			WHERE c.id=$1 FOR SHARE OF i,o
+		`, conversation).Scan(
+			&interest.BuyEnabled, &interest.MaxPriceAmount, &interest.MinQuantity, &interest.PreferredCity, &interest.RequiredAttributes,
+			&offer.PriceAmount, &offer.PriceCurrency, &offer.Quantity, &offer.SellerCity,
+			&offer.Brand, &offer.Model, &offer.Manufacturer, &offer.Condition)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		eligible = err == nil && policy.InterestMatchesOffer(interest, &offer)
 	}
 	if !eligible {
 		_, err = tx.Exec(callCtx, `UPDATE outbound_messages SET status='cancelled',last_error='Outreach no longer eligible' WHERE id=$1`, id)

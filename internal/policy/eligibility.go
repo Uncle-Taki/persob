@@ -3,6 +3,7 @@
 package policy
 
 import (
+	"encoding/json"
 	"strings"
 
 	"github.com/perso/perso-mind/internal/domain"
@@ -25,10 +26,20 @@ func InterestMatchesOffer(interest domain.Interest, offer *domain.Offer) bool {
 			return false
 		}
 		price := *offer.PriceAmount
-		if offer.PriceCurrency == domain.CurrencyRial {
-			price /= 10
+		cap := *interest.MaxPriceAmount
+		if price < 0 || cap < 0 {
+			return false
 		}
-		if price > *interest.MaxPriceAmount {
+		switch offer.PriceCurrency {
+		case domain.CurrencyRial:
+			if price/10 > cap || (price/10 == cap && price%10 != 0) {
+				return false
+			}
+		case domain.CurrencyToman:
+			if price > cap {
+				return false
+			}
+		default:
 			return false
 		}
 	}
@@ -37,6 +48,24 @@ func InterestMatchesOffer(interest domain.Interest, offer *domain.Offer) bool {
 	}
 	if interest.PreferredCity != "" && !strings.EqualFold(strings.TrimSpace(interest.PreferredCity), strings.TrimSpace(offer.SellerCity)) {
 		return false
+	}
+	if len(interest.RequiredAttributes) != 0 {
+		var required map[string]string
+		if json.Unmarshal(interest.RequiredAttributes, &required) != nil || required == nil {
+			return false
+		}
+		actual := map[string]string{
+			"brand":        offer.Brand,
+			"manufacturer": offer.Manufacturer,
+			"model":        offer.Model,
+			"condition":    string(offer.Condition),
+		}
+		for key, want := range required {
+			got := strings.TrimSpace(actual[key])
+			if got == "" || !strings.EqualFold(got, strings.TrimSpace(want)) {
+				return false
+			}
+		}
 	}
 	return true
 }

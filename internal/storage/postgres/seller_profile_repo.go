@@ -84,9 +84,8 @@ func (r *SellerProfileRepo) IncrementOfferCount(ctx context.Context, sellerID in
 
 func (r *SellerProfileRepo) SetOptOut(ctx context.Context, sellerID int64, optOut bool) error {
 	query := `
-		UPDATE seller_profiles
-		SET opted_out = $2, updated_at = NOW()
-		WHERE seller_id = $1
+		INSERT INTO seller_profiles(seller_id, opted_out) VALUES ($1, $2)
+		ON CONFLICT (seller_id) DO UPDATE SET opted_out=EXCLUDED.opted_out, updated_at=NOW()
 	`
 	_, err := r.db.Pool.Exec(ctx, query, sellerID, optOut)
 	if err != nil {

@@ -257,7 +257,10 @@ func (c *Collector) handleTelegramMessageClass(ctx context.Context, e tg.Entitie
 			return nil
 		}
 		activeSources, err := c.telegramSourceRepo.ListActiveSources(ctx)
-		if err == nil {
+		if err != nil {
+			return fmt.Errorf("list active sources: %w", err)
+		}
+		{
 			for _, s := range activeSources {
 				if s.TelegramPeerID == peerID {
 					matchedSource = s
@@ -274,8 +277,7 @@ func (c *Collector) handleTelegramMessageClass(ctx context.Context, e tg.Entitie
 	if matchedSource == nil && c.watchSourceRepo != nil {
 		monitored, err := c.watchSourceRepo.IsChatMonitored(ctx, peerID)
 		if err != nil {
-			slog.Error("error checking watch source monitoring status", "chat_id", peerID, "error", err)
-			return nil
+			return fmt.Errorf("check legacy watch source: %w", err)
 		}
 		if !monitored && c.mockClient == nil {
 			return nil
@@ -295,8 +297,7 @@ func (c *Collector) handleTelegramMessageClass(ctx context.Context, e tg.Entitie
 	adapter := GetIngestionAdapter(sourceType, isDiscussion)
 	telegramMsg, err := adapter.AdaptMessage(ctx, e, msg, matchedSource)
 	if err != nil {
-		slog.Error("failed to adapt telegram message", "error", err)
-		return nil
+		return fmt.Errorf("adapt telegram message: %w", err)
 	}
 
 	if isDiscussion && c.marketDB != nil {

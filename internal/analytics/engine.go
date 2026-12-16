@@ -65,20 +65,6 @@ func (e *Engine) calculateProductStatistics(ctx context.Context, productID uuid.
 			prices = append(prices, normP)
 		}
 	}
-	if len(prices) == 0 {
-		basisGroups := map[string][]int64{}
-		for _, o := range offers {
-			if o.PriceAmount != nil && *o.PriceAmount > 0 && o.PriceBasis != "" && o.PriceBasis != "unknown" {
-				basisGroups[o.PriceBasis] = append(basisGroups[o.PriceBasis], domain.TomanAmount(*o.PriceAmount, o.PriceCurrency))
-			}
-		}
-		for b, grp := range basisGroups {
-			if len(grp) > len(prices) {
-				prices = grp
-				cBasis = b
-			}
-		}
-	}
 
 	if len(prices) == 0 {
 		return &domain.PriceStatistics{

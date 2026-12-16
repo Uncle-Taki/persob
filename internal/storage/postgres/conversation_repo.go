@@ -263,7 +263,7 @@ func (r *ConversationRepo) ListVisibleToUser(ctx context.Context, userID uuid.UU
 		stateClause = " AND c.state=$2"
 		args = append(args, state)
 	}
-	visible := `EXISTS (SELECT 1 FROM conversation_requests cr JOIN offers o ON o.id=cr.offer_id JOIN source_assignments sa ON sa.workspace_id=o.workspace_id AND sa.source_id=o.source_id WHERE cr.conversation_id=c.id AND cr.user_id=$1 AND sa.buyer_id=$1)`
+	visible := conversationBuyerVisibility
 	var total int64
 	if err := r.db.Pool.QueryRow(ctx, "SELECT COUNT(*) FROM conversations c WHERE "+visible+stateClause, args...).Scan(&total); err != nil {
 		return nil, 0, err
@@ -307,14 +307,24 @@ func (r *ConversationRepo) HasCurrentBuyerGrant(ctx context.Context, conversatio
    JOIN telegram_sources s ON s.id=o.source_id AND s.workspace_id=o.workspace_id AND s.is_active=true AND s.deleted_at IS NULL AND s.ingestion_status='active'
    JOIN source_assignments sa ON sa.workspace_id=o.workspace_id AND sa.source_id=o.source_id AND sa.buyer_id=cr.user_id
    JOIN interests i ON i.user_id=cr.user_id AND i.product_id=c.product_id AND i.buy_enabled=true
-   WHERE c.id=$1
+   WHERE c.id=$1 AND o.seller_id=c.seller_id AND `+eligibleOffer+`
   )`, conversationID).Scan(&allowed)
 	return allowed, err
 }
 
+const conversationBuyerVisibility = `EXISTS (
+	SELECT 1 FROM conversation_requests cr
+	JOIN users u ON u.id=cr.user_id AND u.active AND u.role='buyer'
+	JOIN offers o ON o.id=cr.offer_id
+	JOIN telegram_sources ts ON ts.workspace_id=o.workspace_id AND ts.id=o.source_id
+	JOIN source_assignments sa ON sa.workspace_id=o.workspace_id AND sa.source_id=o.source_id AND sa.buyer_id=u.id
+	WHERE cr.conversation_id=c.id AND cr.user_id=$1 AND c.owner_id=u.id
+	  AND ts.is_active AND ts.deleted_at IS NULL AND ts.ingestion_status='active'
+)`
+
 func (r *ConversationRepo) GetByIDForUser(ctx context.Context, id, userID uuid.UUID) (*domain.Conversation, error) {
 	var exists bool
-	err := r.db.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM conversation_requests cr JOIN offers o ON o.id=cr.offer_id JOIN source_assignments sa ON sa.workspace_id=o.workspace_id AND sa.source_id=o.source_id WHERE cr.conversation_id=$1 AND cr.user_id=$2 AND sa.buyer_id=$2)`, id, userID).Scan(&exists)
+	err := r.db.Pool.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM conversations c WHERE c.id=$2 AND "+conversationBuyerVisibility+")", userID, id).Scan(&exists)
 	if err != nil || !exists {
 		return nil, err
 	}
@@ -330,6 +340,18 @@ func (r *ConversationRepo) SaveProgress(ctx context.Context, c *domain.Conversat
 	}
 	defer tx.Rollback(ctx)
 	if inbound, ok := ctx.Value(inboundKey{}).(inboundEvent); ok {
+		if replyID, guarded := ctx.Value(promptReplyKey{}).(int64); guarded {
+			var id uuid.UUID
+			err = tx.QueryRow(ctx, "SELECT c.id "+promptReplyScope+
+				" AND c.id=$3 AND c.version=$4 FOR UPDATE OF c,u,i,o,ts,sa",
+				inbound.peer, replyID, c.ID, c.Version).Scan(&id)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+		}
 		tag, err := tx.Exec(ctx, `INSERT INTO inbound_receipts(peer_id,message_id,conversation_id,text) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`, inbound.peer, inbound.message, c.ID, inbound.text)
 		if err != nil {
 			return err
@@ -431,7 +453,7 @@ func (r *ConversationRepo) SaveProgress(ctx context.Context, c *domain.Conversat
 			}
 		}
 	}
-	if c.State == domain.ConvStatePaused || c.State == domain.ConvStateCompleted || c.State == domain.ConvStateDeclined || c.State == domain.ConvStateOptedOut {
+	if c.State == domain.ConvStateCompleted || c.State == domain.ConvStateDeclined || c.State == domain.ConvStateOptedOut {
 		if _, err = tx.Exec(ctx, `UPDATE outbound_messages SET status='cancelled' WHERE conversation_id=$1 AND status IN ('queued','failed')`, c.ID); err != nil {
 			return err
 		}
@@ -442,6 +464,47 @@ func (r *ConversationRepo) SaveProgress(ctx context.Context, c *domain.Conversat
 	c.Version++
 	return nil
 }
+
+// A private answer can affect only the latest delivered prompt in its own
+// seller dialogue. A newer queued question also invalidates the old prompt.
+const promptReplyScope = `
+FROM conversations c
+JOIN outbound_messages m ON m.conversation_id=c.id AND m.seller_id=c.seller_id
+JOIN users u ON u.id=c.owner_id AND u.active AND u.role='buyer'
+JOIN interests i ON i.user_id=u.id AND i.product_id=c.product_id AND i.buy_enabled
+JOIN offers o ON o.id=c.offer_id AND o.seller_id=c.seller_id
+JOIN telegram_sources ts ON ts.id=o.source_id AND ts.workspace_id=o.workspace_id
+JOIN source_assignments sa ON sa.workspace_id=o.workspace_id AND sa.source_id=o.source_id AND sa.buyer_id=u.id
+WHERE c.seller_id=$1 AND m.telegram_message_id=$2 AND m.status='sent'
+ AND c.state IN ('AWAITING_CONSENT','WAITING_FOR_REPLY') AND c.approved_at IS NOT NULL
+ AND ts.is_active AND ts.deleted_at IS NULL AND ts.ingestion_status='active'
+ AND ` + eligibleOffer + `
+ AND o.source_revision_at <= c.approved_at
+ AND NOT EXISTS (SELECT 1 FROM seller_profiles sp WHERE sp.seller_id=c.seller_id AND sp.opted_out)
+ AND NOT EXISTS (
+   SELECT 1 FROM outbound_messages later WHERE later.conversation_id=c.id
+   AND (later.created_at,later.id)>(m.created_at,m.id)
+ )`
+
+func (r *ConversationRepo) FindBySentPrompt(ctx context.Context, seller, replyID int64) (*domain.Conversation, error) {
+	var id uuid.UUID
+	err := r.db.Pool.QueryRow(ctx, "SELECT c.id "+promptReplyScope+
+		" AND (SELECT COUNT(*) FROM outbound_messages WHERE seller_id=$1 AND telegram_message_id=$2 AND status='sent')=1", seller, replyID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return r.GetByID(ctx, id)
+}
+
+type promptReplyKey struct{}
+
+func WithPromptReply(ctx context.Context, seller, message, replyID int64, text string) context.Context {
+	return context.WithValue(WithInbound(ctx, seller, message, text), promptReplyKey{}, replyID)
+}
+
 func (r *ConversationRepo) FindActiveBySeller(ctx context.Context, seller int64) (*domain.Conversation, error) {
 	var id uuid.UUID
 	err := r.db.Pool.QueryRow(ctx, `SELECT id FROM conversations WHERE seller_id=$1 AND state IN ('AWAITING_CONSENT','WAITING_FOR_REPLY','ACTIVE') ORDER BY updated_at DESC LIMIT 1`, seller).Scan(&id)

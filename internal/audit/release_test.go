@@ -98,7 +98,7 @@ func product(t *testing.T, db *postgres.DB, name string) *domain.Product {
 }
 func offer(t *testing.T, db *postgres.DB, p *domain.Product, source string, amount int64, currency domain.Currency) *domain.Offer {
 	t.Helper()
-	o := &domain.Offer{ProductID: &p.ID, SourceMessageID: source, SellerID: 123, Brand: "Apple", Model: p.Model, Condition: domain.ConditionNew, Quantity: 1, PriceAmount: &amount, PriceCurrency: currency, PriceConfidence: 0.9, ExtractionConfidence: 0.9, SellerCity: "تهران"}
+	o := &domain.Offer{ProductID: &p.ID, SourceMessageID: source, SellerID: 123, Brand: "Apple", Model: p.Model, Condition: domain.ConditionNew, Quantity: 1, PriceAmount: &amount, PriceCurrency: currency, PriceBasis: "unit", PriceConfidence: 0.9, ExtractionConfidence: 0.9, SellerCity: "تهران"}
 	if err := postgres.NewOfferRepo(db).Create(context.Background(), o); err != nil {
 		t.Fatal(err)
 	}
@@ -550,5 +550,79 @@ func TestConcurrentFreshDatabaseMigrations(t *testing.T) {
 		if err := <-errs; err != nil {
 			t.Errorf("concurrent migration: %v", err)
 		}
+	}
+}
+
+func TestPrivateReplyRequiresCurrentSentPrompt(t *testing.T) {
+	ctx := context.Background()
+	db := database(t, true)
+	p := product(t, db, "Fixture sensor")
+	o := offer(t, db, p, "-1001_1", 100, domain.CurrencyToman)
+	source := &domain.TelegramSource{
+		OwnerID: buyerID, TelegramPeerID: -1001001,
+		Title: "prompt fixture", SourceType: domain.TelegramSourceTypeSupergroup,
+		DetectedType: domain.TelegramSourceTypeSupergroup, IsActive: true,
+		IngestionStatus: domain.IngestionStatusActive,
+	}
+	if err := postgres.NewTelegramSourceRepo(db).Create(ctx, source); err != nil {
+		t.Fatal(err)
+	}
+	steps := []struct {
+		query string
+		args  []any
+	}{
+		{"UPDATE users SET role='buyer' WHERE id=$1", []any{buyerID}},
+		{"INSERT INTO source_assignments(source_id,buyer_id) VALUES($1,$2)", []any{source.ID, buyerID}},
+		{"UPDATE offers SET source_id=$1 WHERE id=$2", []any{source.ID, o.ID}},
+	}
+	for _, step := range steps {
+		if _, err := db.Pool.Exec(ctx, step.query, step.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := postgres.NewInterestRepo(db).Create(ctx, &domain.Interest{
+		UserID: buyerID, ProductID: p.ID, BuyEnabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	repo := postgres.NewConversationRepo(db)
+	c := &domain.Conversation{ID: uuid.New(), OwnerID: &buyerID, OfferID: &o.ID,
+		ProductID: &p.ID, SellerID: o.SellerID, State: domain.ConvStateAwaitingApproval}
+	if err := repo.Create(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	c, err := repo.GetByID(ctx, c.ID)
+	if err != nil || c == nil {
+		t.Fatalf("conversation: %v", err)
+	}
+	now := time.Now()
+	c.ApprovedAt = &now
+	c.State = domain.ConvStateAwaitingConsent
+	if err := repo.SaveProgress(ctx, c, "fixture question"); err != nil {
+		t.Fatal(err)
+	}
+	lookup := func(want bool) {
+		t.Helper()
+		got, err := repo.FindBySentPrompt(ctx, o.SellerID, 42)
+		if err != nil || (got != nil) != want || (got != nil && got.ID != c.ID) {
+			t.Fatalf("lookup want %v, got %+v, %v", want, got, err)
+		}
+	}
+	lookup(false)
+	if _, err := db.Pool.Exec(ctx, "UPDATE outbound_messages SET status='sent', telegram_message_id=42 WHERE conversation_id=$1", c.ID); err != nil {
+		t.Fatal(err)
+	}
+	lookup(true)
+	if _, err := db.Pool.Exec(ctx, "DELETE FROM source_assignments WHERE source_id=$1", source.ID); err != nil {
+		t.Fatal(err)
+	}
+	lookup(false)
+	c.State = domain.ConvStateActive
+	if err := repo.SaveProgress(postgres.WithPromptReply(ctx, o.SellerID, 43, 42, "fixture answer"), c, ""); err != nil {
+		t.Fatal(err)
+	}
+	current, err := repo.GetByID(ctx, c.ID)
+	if err != nil || current == nil || current.State != domain.ConvStateAwaitingConsent {
+		t.Fatalf("revoked reply changed conversation: %+v, %v", current, err)
 	}
 }
