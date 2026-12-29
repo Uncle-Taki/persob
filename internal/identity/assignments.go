@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/perso/perso-mind/internal/api/httputil"
 	"github.com/perso/perso-mind/internal/domain"
+	"github.com/perso/perso-mind/internal/storage/postgres"
 )
 
 type SourceAssignments struct {
@@ -56,6 +57,14 @@ func (s *Service) SourceAssignments(w http.ResponseWriter, r *http.Request) {
 			seen[u] = true
 		}
 	}
+	if r.Method == http.MethodPut {
+		releaseBoundary, lockErr := (&postgres.DB{Pool: s.Pool}).SendBoundaryLock(r.Context(), true)
+		if lockErr != nil {
+			respondError(w, lockErr)
+			return
+		}
+		defer releaseBoundary.Release()
+	}
 	tx, err := s.lock(r.Context())
 	if err != nil {
 		respondError(w, err)
@@ -101,6 +110,38 @@ func (s *Service) SourceAssignments(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if _, err = tx.Exec(r.Context(), `INSERT INTO source_assignments(source_id,buyer_id,assigned_by) SELECT $1,unnest($2::uuid[]),$3`, id, *req.BuyerIDs, a.ID); err != nil {
+			respondError(w, err)
+			return
+		}
+		// A later re-grant must never revive approval queued against an earlier
+		// assignment set. Existing conversations remain as invalidated evidence.
+		if _, err = tx.Exec(r.Context(), `UPDATE action_approvals a SET status='revoked',revoked_at=NOW()
+			FROM conversations c JOIN offers o ON o.id=c.offer_id
+			WHERE a.conversation_id=c.id AND o.source_id=$1
+			  AND a.revoked_at IS NULL AND a.status IN ('pending','approved','used')`, id); err != nil {
+			respondError(w, err)
+			return
+		}
+		if _, err = tx.Exec(r.Context(), `UPDATE conversations c SET invalidated_at=COALESCE(c.invalidated_at,NOW()),
+			invalidated_reason='source_assignment_replaced',approved_at=NULL,approval_expires_at=NULL,
+			approval_action_id=NULL,approval_action_digest='',approval_requirement_id=NULL,approval_requirement_version=NULL,
+			version=c.version+1,updated_at=NOW()
+			FROM offers o WHERE c.offer_id=o.id AND o.source_id=$1 AND c.invalidated_at IS NULL`, id); err != nil {
+			respondError(w, err)
+			return
+		}
+		if _, err = tx.Exec(r.Context(), `UPDATE outbound_messages SET status='cancelled',cancel_reason='source_assignment_changed',claimed_at=NULL,
+			last_error='Source assignments changed'
+			WHERE conversation_id IN (SELECT c.id FROM conversations c JOIN offers o ON o.id=c.offer_id WHERE o.source_id=$1)
+			  AND (status IN ('queued','failed') OR (status='sending' AND send_started_at IS NULL))`, id); err != nil {
+			respondError(w, err)
+			return
+		}
+		if _, err = tx.Exec(r.Context(), `UPDATE outbound_messages m SET status='uncertain',uncertain_reason='assignment_changed_during_send',
+			last_error='Delivery outcome requires review'
+			FROM conversations c JOIN offers o ON o.id=c.offer_id
+			WHERE m.conversation_id=c.id AND o.source_id=$1
+			  AND m.status='sending' AND m.send_started_at IS NOT NULL`, id); err != nil {
 			respondError(w, err)
 			return
 		}

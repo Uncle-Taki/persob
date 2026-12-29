@@ -27,6 +27,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/perso/perso-mind/internal/api/httputil"
 	"github.com/perso/perso-mind/internal/domain"
+	"github.com/perso/perso-mind/internal/storage/postgres"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -320,7 +321,7 @@ func (s *Service) Login(w http.ResponseWriter, r *http.Request) {
 func (s *Service) Session(w http.ResponseWriter, r *http.Request, outreach bool) {
 	u := Current(r.Context())
 	raw, _ := r.Context().Value(sessionKey{}).(string)
-	httputil.RespondJSON(w, 200, map[string]any{"user_id": u.ID, "user": u, "csrf_token": csrf(raw), "permissions": Permissions(u), "catalog_domain": "healthcare", "workspace_mode": "multi_user_identity", "marketplace_access": true, "demo": false, "outreach_enabled": outreach && admin(u.Role)})
+	httputil.RespondJSON(w, 200, map[string]any{"user_id": u.ID, "user": u, "csrf_token": csrf(raw), "permissions": Permissions(u), "catalog_domain": "healthcare", "workspace_mode": "multi_user_identity", "marketplace_access": true, "demo": false, "outreach_enabled": outreach})
 }
 func (s *Service) Logout(w http.ResponseWriter, r *http.Request) {
 	raw, _ := r.Context().Value(sessionKey{}).(string)
@@ -403,6 +404,14 @@ func (s *Service) update(w http.ResponseWriter, r *http.Request, self bool) {
 		httputil.RespondError(w, 403, "Profile updates cannot change role or account status")
 		return
 	}
+	if !self && (req.Active != nil || req.Role != nil) {
+		releaseBoundary, lockErr := (&postgres.DB{Pool: s.Pool}).SendBoundaryLock(r.Context(), true)
+		if lockErr != nil {
+			respondError(w, lockErr)
+			return
+		}
+		defer releaseBoundary.Release()
+	}
 	tx, err := s.lock(r.Context())
 	if err != nil {
 		respondError(w, err)
@@ -471,6 +480,29 @@ func (s *Service) update(w http.ResponseWriter, r *http.Request, self bool) {
 	revoked := oldRole != u.Role || oldActive != u.Active
 	if err == nil && revoked {
 		_, err = tx.Exec(r.Context(), `DELETE FROM user_sessions WHERE user_id=$1`, id)
+	}
+	if err == nil && revoked && (!u.Active || u.Role != domain.RoleBuyer) {
+		if _, err = tx.Exec(r.Context(), `UPDATE action_approvals SET status='revoked',revoked_at=NOW()
+			WHERE owner_id=$1 AND revoked_at IS NULL AND status IN ('pending','approved','used')`, id); err != nil {
+			// fall through to common error handling
+		} else {
+			_, err = tx.Exec(r.Context(), `UPDATE conversations SET invalidated_at=COALESCE(invalidated_at,NOW()),
+				invalidated_reason='buyer_authorization_changed',approved_at=NULL,approval_expires_at=NULL,
+				approval_action_id=NULL,approval_action_digest='',approval_requirement_id=NULL,approval_requirement_version=NULL,
+				version=version+1,updated_at=NOW() WHERE owner_id=$1 AND invalidated_at IS NULL`, id)
+		}
+		if err == nil {
+			_, err = tx.Exec(r.Context(), `UPDATE outbound_messages SET status='cancelled',cancel_reason='buyer_authorization_changed',claimed_at=NULL,
+				last_error='Buyer authorization changed'
+				WHERE conversation_id IN (SELECT id FROM conversations WHERE owner_id=$1)
+				  AND (status IN ('queued','failed') OR (status='sending' AND send_started_at IS NULL))`, id)
+		}
+		if err == nil {
+			_, err = tx.Exec(r.Context(), `UPDATE outbound_messages SET status='uncertain',uncertain_reason='authorization_changed_during_send',
+				last_error='Delivery outcome requires review'
+				WHERE conversation_id IN (SELECT id FROM conversations WHERE owner_id=$1)
+				  AND status='sending' AND send_started_at IS NOT NULL`, id)
+		}
 	}
 	if err == nil {
 		err = audit(r.Context(), tx, a.ID, "account_updated", id)

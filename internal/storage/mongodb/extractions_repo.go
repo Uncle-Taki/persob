@@ -14,11 +14,13 @@ import (
 )
 
 type LLMExtractionsRepo struct {
+	db   *DB
 	coll *mongo.Collection
 }
 
 func NewLLMExtractionsRepo(db *DB) *LLMExtractionsRepo {
 	return &LLMExtractionsRepo{
+		db:   db,
 		coll: db.Database.Collection("llm_extractions"),
 	}
 }
@@ -29,6 +31,9 @@ func (r *LLMExtractionsRepo) Save(ctx context.Context, ext *domain.LLMExtraction
 	}
 	if ext.CreatedAt.IsZero() {
 		ext.CreatedAt = time.Now().UTC()
+	}
+	if ext.ExpiresAt == nil {
+		ext.ExpiresAt = r.db.expiryFrom(ext.CreatedAt)
 	}
 	_, err := r.coll.InsertOne(ctx, ext)
 	if err != nil {

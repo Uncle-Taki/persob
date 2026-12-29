@@ -166,10 +166,10 @@ func TestCovAnalyticsGetConditionComparison(t *testing.T) {
 
 	// New: 100 toman. Used: 200 toman.
 	newP, usedP := int64(100), int64(200)
-	if err := postgres.NewOfferRepo(db).Create(ctx, &domain.Offer{ID: covOfferID1, ProductID: &covProductA, SourceMessageID: "cc-1", SellerID: 1, PriceAmount: &newP, Condition: domain.ConditionNew, SourceRevisionAt: covNow}); err != nil {
+	if err := postgres.NewOfferRepo(db).Create(ctx, &domain.Offer{ID: covOfferID1, ProductID: &covProductA, SourceMessageID: "cc-1", SellerID: 1, PriceAmount: &newP, PriceCurrency: domain.CurrencyToman, PriceBasis: "unit", Condition: domain.ConditionNew, SourceRevisionAt: covNow}); err != nil {
 		t.Fatal(err)
 	}
-	if err := postgres.NewOfferRepo(db).Create(ctx, &domain.Offer{ID: covOfferID2, ProductID: &covProductA, SourceMessageID: "cc-2", SellerID: 1, PriceAmount: &usedP, Condition: domain.ConditionUsedGood, SourceRevisionAt: covNow}); err != nil {
+	if err := postgres.NewOfferRepo(db).Create(ctx, &domain.Offer{ID: covOfferID2, ProductID: &covProductA, SourceMessageID: "cc-2", SellerID: 1, PriceAmount: &usedP, PriceCurrency: domain.CurrencyToman, PriceBasis: "unit", Condition: domain.ConditionUsedGood, SourceRevisionAt: covNow}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -226,13 +226,13 @@ func TestCovAnalyticsGetCityComparison(t *testing.T) {
 
 	// Tehran 100, Shiraz 200, and one with no city (nameless).
 	t1, t2, t3 := int64(100), int64(200), int64(300)
-	if err := postgres.NewOfferRepo(db).Create(ctx, &domain.Offer{ID: covOfferID1, ProductID: &covProductA, SourceMessageID: "city-1", SellerID: 1, PriceAmount: &t1, SellerCity: "Tehran", SourceRevisionAt: covNow}); err != nil {
+	if err := postgres.NewOfferRepo(db).Create(ctx, &domain.Offer{ID: covOfferID1, ProductID: &covProductA, SourceMessageID: "city-1", SellerID: 1, PriceAmount: &t1, PriceCurrency: domain.CurrencyToman, PriceBasis: "unit", SellerCity: "Tehran", SourceRevisionAt: covNow}); err != nil {
 		t.Fatal(err)
 	}
-	if err := postgres.NewOfferRepo(db).Create(ctx, &domain.Offer{ID: covOfferID2, ProductID: &covProductA, SourceMessageID: "city-2", SellerID: 1, PriceAmount: &t2, SellerCity: "Shiraz", SourceRevisionAt: covNow}); err != nil {
+	if err := postgres.NewOfferRepo(db).Create(ctx, &domain.Offer{ID: covOfferID2, ProductID: &covProductA, SourceMessageID: "city-2", SellerID: 1, PriceAmount: &t2, PriceCurrency: domain.CurrencyToman, PriceBasis: "unit", SellerCity: "Shiraz", SourceRevisionAt: covNow}); err != nil {
 		t.Fatal(err)
 	}
-	if err := postgres.NewOfferRepo(db).Create(ctx, &domain.Offer{ID: uuid.New(), ProductID: &covProductA, SourceMessageID: "city-3", SellerID: 1, PriceAmount: &t3, SellerCity: "", SourceRevisionAt: covNow}); err != nil {
+	if err := postgres.NewOfferRepo(db).Create(ctx, &domain.Offer{ID: uuid.New(), ProductID: &covProductA, SourceMessageID: "city-3", SellerID: 1, PriceAmount: &t3, PriceCurrency: domain.CurrencyToman, PriceBasis: "unit", SellerCity: "", SourceRevisionAt: covNow}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -276,13 +276,13 @@ func TestCovAnalyticsGetBrandComparison(t *testing.T) {
 	// Two Apple offers, one BrandB offer.
 	a1, a2, b1 := int64(100), int64(200), int64(50)
 	// covOfferForCreate sets Brand to "Apple".
-	if err := postgres.NewOfferRepo(db).Create(ctx, &domain.Offer{ID: covOfferID1, ProductID: &covProductA, SourceMessageID: "br-1", SellerID: 1, Brand: "Apple", PriceAmount: &a1, SourceRevisionAt: covNow}); err != nil {
+	if err := postgres.NewOfferRepo(db).Create(ctx, &domain.Offer{ID: covOfferID1, ProductID: &covProductA, SourceMessageID: "br-1", SellerID: 1, Brand: "Apple", PriceAmount: &a1, PriceCurrency: domain.CurrencyToman, PriceBasis: "unit", SourceRevisionAt: covNow}); err != nil {
 		t.Fatal(err)
 	}
-	if err := postgres.NewOfferRepo(db).Create(ctx, &domain.Offer{ID: covOfferID2, ProductID: &covProductA, SourceMessageID: "br-2", SellerID: 1, Brand: "Apple", PriceAmount: &a2, SourceRevisionAt: covNow}); err != nil {
+	if err := postgres.NewOfferRepo(db).Create(ctx, &domain.Offer{ID: covOfferID2, ProductID: &covProductA, SourceMessageID: "br-2", SellerID: 1, Brand: "Apple", PriceAmount: &a2, PriceCurrency: domain.CurrencyToman, PriceBasis: "unit", SourceRevisionAt: covNow}); err != nil {
 		t.Fatal(err)
 	}
-	if err := postgres.NewOfferRepo(db).Create(ctx, &domain.Offer{ID: uuid.New(), ProductID: &covProductA, SourceMessageID: "br-3", SellerID: 1, Brand: "BrandB", PriceAmount: &b1, SourceRevisionAt: covNow}); err != nil {
+	if err := postgres.NewOfferRepo(db).Create(ctx, &domain.Offer{ID: uuid.New(), ProductID: &covProductA, SourceMessageID: "br-3", SellerID: 1, Brand: "BrandB", PriceAmount: &b1, PriceCurrency: domain.CurrencyToman, PriceBasis: "unit", SourceRevisionAt: covNow}); err != nil {
 		t.Fatal(err)
 	}
 

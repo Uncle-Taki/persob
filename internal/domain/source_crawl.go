@@ -10,26 +10,32 @@ import (
 
 // SourceCrawl is a durable, independently checkpointed collection of source history.
 type SourceCrawl struct {
-	ID           uuid.UUID  `json:"id"`
-	WorkspaceID  uuid.UUID  `json:"workspace_id"`
-	SourceID     uuid.UUID  `json:"source_id"`
-	RequestedBy  uuid.UUID  `json:"requested_by"`
-	StartAt      time.Time  `json:"start_at"`
-	EndAt        time.Time  `json:"end_at"`
-	Status       string     `json:"status"`
-	OffsetID     int        `json:"offset_id"`
-	Scanned      int64      `json:"scanned"`
-	NewCount     int64      `json:"new_count"`
-	UpdatedCount int64      `json:"updated_count"`
-	SkippedCount int64      `json:"skipped_count"`
-	OldestAt     *time.Time `json:"oldest_at"`
-	Attempts     int        `json:"attempts"`
-	AvailableAt  time.Time  `json:"available_at"`
-	CreatedAt    time.Time  `json:"created_at"`
-	UpdatedAt    time.Time  `json:"updated_at"`
-	LastError    string     `json:"last_error"`
-	ClaimToken   *uuid.UUID `json:"-"`
-	LeaseUntil   *time.Time `json:"-"`
+	ID             uuid.UUID  `json:"id"`
+	WorkspaceID    uuid.UUID  `json:"workspace_id"`
+	SourceID       uuid.UUID  `json:"source_id"`
+	RequestedBy    uuid.UUID  `json:"requested_by"`
+	StartAt        time.Time  `json:"start_at"`
+	EndAt          time.Time  `json:"end_at"`
+	Status         string     `json:"status"`
+	OffsetID       int        `json:"offset_id"`
+	LinkedOffsetID int        `json:"linked_offset_id"`
+	ParentComplete bool       `json:"parent_complete"`
+	LinkedComplete bool       `json:"linked_complete"`
+	Scanned        int64      `json:"scanned"`
+	NewCount       int64      `json:"new_count"`
+	UpdatedCount   int64      `json:"updated_count"`
+	SkippedCount   int64      `json:"skipped_count"`
+	OldestAt       *time.Time `json:"oldest_at"`
+	Attempts       int        `json:"attempts"`
+	AvailableAt    time.Time  `json:"available_at"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+	LastError      string     `json:"last_error"`
+	ClaimToken     *uuid.UUID `json:"-"`
+	LeaseUntil     *time.Time `json:"-"`
+	// ObservedMessageIDs is page-local evidence persisted by CommitPage. It is
+	// never scanned from the crawl row.
+	ObservedMessageIDs []string `json:"-"`
 }
 
 type CrawlProgress struct {

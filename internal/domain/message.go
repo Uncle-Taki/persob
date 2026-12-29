@@ -56,6 +56,16 @@ type TelegramMessage struct {
 	NormalizedText      string                 `bson:"normalized_text,omitempty" json:"normalized_text,omitempty"`
 	ProcessingStatus    ProcessingStatus       `bson:"processing_status" json:"processing_status"`
 	ProcessingVersion   int                    `bson:"processing_version" json:"processing_version"`
+	ExpiresAt           *time.Time             `bson:"expires_at,omitempty" json:"expires_at,omitempty"`
+
+	// Dispatch and reconciliation state. A stream id is retained so a
+	// reconciler can distinguish work still in Redis from work lost after the
+	// dispatch marker was committed.
+	DispatchStreamID    string     `bson:"dispatch_stream_id,omitempty" json:"dispatch_stream_id,omitempty"`
+	ReconcileAttempts   int        `bson:"reconcile_attempts,omitempty" json:"reconcile_attempts,omitempty"`
+	ReconcileClaimUntil *time.Time `bson:"reconcile_claim_until,omitempty" json:"reconcile_claim_until,omitempty"`
+	ReconcileExhausted  bool       `bson:"reconcile_exhausted,omitempty" json:"reconcile_exhausted,omitempty"`
+	ReconcileResult     string     `bson:"reconcile_result,omitempty" json:"reconcile_result,omitempty"`
 }
 
 type TelegramUpdate struct {
@@ -65,6 +75,7 @@ type TelegramUpdate struct {
 	ChatID     int64                  `bson:"chat_id,omitempty" json:"chat_id,omitempty"`
 	Payload    map[string]interface{} `bson:"payload" json:"payload"`
 	ReceivedAt time.Time              `bson:"received_at" json:"received_at"`
+	ExpiresAt  *time.Time             `bson:"expires_at,omitempty" json:"expires_at,omitempty"`
 }
 
 type ExtractedProduct struct {
@@ -114,6 +125,7 @@ type ExtractedMessage struct {
 	Confidence        float64            `bson:"confidence" json:"confidence"`
 	ExtractionVersion int                `bson:"extraction_version" json:"extraction_version"`
 	CreatedAt         time.Time          `bson:"created_at" json:"created_at"`
+	ExpiresAt         *time.Time         `bson:"expires_at,omitempty" json:"expires_at,omitempty"`
 }
 
 type ProcessingJob struct {
@@ -137,6 +149,7 @@ type LLMExtraction struct {
 	ExtractedPrices   []ExtractedPrice   `bson:"extracted_prices" json:"extracted_prices"`
 	ModelName         string             `bson:"model_name,omitempty" json:"model_name,omitempty"`
 	CreatedAt         time.Time          `bson:"created_at" json:"created_at"`
+	ExpiresAt         *time.Time         `bson:"expires_at,omitempty" json:"expires_at,omitempty"`
 }
 
 type ConversationEvent struct {
@@ -145,4 +158,5 @@ type ConversationEvent struct {
 	EventType      string                 `bson:"event_type" json:"event_type"`
 	Payload        map[string]interface{} `bson:"payload" json:"payload"`
 	Timestamp      time.Time              `bson:"timestamp" json:"timestamp"`
+	ExpiresAt      *time.Time             `bson:"expires_at,omitempty" json:"expires_at,omitempty"`
 }

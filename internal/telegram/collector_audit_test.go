@@ -62,6 +62,9 @@ func TestNormalizedSourceIngestionAndPause(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err = mongoDB.Prepare(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
 	defer mongoDB.Close(ctx)
 	defer mongoDB.Database.Drop(ctx)
 	rc, err := queue.Connect(ctx, addr, "", 0)

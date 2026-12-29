@@ -16,8 +16,8 @@ INSERT INTO product_aliases (product_id,alias,normalized_alias,locale,alias_type
 ('22222222-2222-2222-2222-222222222222','دستکش نیتریل','دستکش نیتریل','fa','persian_name'),
 ('22222222-2222-2222-2222-222222222223','دستگاه فشار خون دیجیتال','دستگاه فشار خون دیجیتال','fa','persian_name')
 ON CONFLICT DO NOTHING;
-INSERT INTO interests (user_id,product_id,sell_enabled,buy_enabled,max_price_amount,min_quantity,preferred_city)
-VALUES ('11111111-1111-1111-1111-111111111111','22222222-2222-2222-2222-222222222221',false,true,30000,12,'تهران')
+INSERT INTO interests (id,user_id,product_id,sell_enabled,buy_enabled,max_price_amount,min_quantity,preferred_city)
+VALUES ('44444444-4444-4444-4444-444444444441','11111111-1111-1111-1111-111111111111','22222222-2222-2222-2222-222222222221',false,true,30000,12,'تهران')
 ON CONFLICT DO NOTHING;
 INSERT INTO watch_sources (user_id,telegram_chat_id,username,title,source_type,sell_enabled,buy_enabled,monitoring_status)
 VALUES ('11111111-1111-1111-1111-111111111111',-1001234567890,'sample_healthcare','بازار آزمایشی سلامت','channel',false,true,'active')

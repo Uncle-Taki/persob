@@ -33,6 +33,7 @@ type Handlers struct {
 	OfferHandler          *handlers.OfferHandler
 	ConversationHandler   *handlers.ConversationHandler
 	AnalyticsHandler      *handlers.AnalyticsHandler
+	BuyerHandler          *handlers.BuyerHandler
 }
 
 func NewRouter(h *Handlers) http.Handler {
@@ -80,6 +81,9 @@ func NewRouter(h *Handlers) http.Handler {
 		if h.Identity != nil {
 			r.Use(h.Identity.Middleware)
 			r.Use(h.Identity.Marketplace)
+			if h.Identity.Pool != nil {
+				r.Use(PrivilegedReadAudit(h.Identity.Pool))
+			}
 		} else {
 			r.Use(AuthenticationMiddleware(h.AllowDemoAuth))
 		}
@@ -171,7 +175,41 @@ func NewRouter(h *Handlers) http.Handler {
 			r.Post("/{id}/pause", h.ConversationHandler.Pause)
 			r.Post("/{id}/resume", h.ConversationHandler.Resume)
 			r.Post("/{id}/close", h.ConversationHandler.Close)
+			r.Post("/{id}/delivery", h.ConversationHandler.ResolveDelivery)
+			if h.BuyerHandler != nil {
+				r.Get("/{id}/claims", h.BuyerHandler.ListClaims)
+				r.Post("/{id}/claims", h.BuyerHandler.CreateClaim)
+				r.Get("/{id}/quotes", h.BuyerHandler.ListQuotes)
+				r.Post("/{id}/quotes", h.BuyerHandler.RecordQuote)
+				r.Post("/{id}/quotes/decline", h.BuyerHandler.DeclineQuote)
+				r.Post("/{id}/counter", h.BuyerHandler.Counter)
+				r.Get("/{id}/outcome", h.BuyerHandler.Outcome)
+				r.Post("/{id}/outcome", h.BuyerHandler.FinalizeOutcome)
+			}
 		})
+		if h.BuyerHandler != nil {
+			r.Route("/requirements", func(r chi.Router) {
+				r.Get("/", h.BuyerHandler.List)
+				r.Post("/preview", h.BuyerHandler.Preview)
+				r.Get("/{id}", h.BuyerHandler.Get)
+				r.Post("/{id}/confirm", h.BuyerHandler.Confirm)
+				r.Post("/{id}/abandon", h.BuyerHandler.Abandon)
+				r.Post("/{id}/shortlist", h.BuyerHandler.Shortlist)
+				r.Post("/{id}/offers/{offer_id}/availability", h.BuyerHandler.RequestAvailability)
+			})
+			r.Post("/claims/{id}/review", h.BuyerHandler.ReviewClaim)
+			r.Get("/inbox", h.BuyerHandler.Inbox)
+			r.Post("/inbox/{id}/read", h.BuyerHandler.MarkInboxRead)
+			r.Route("/action-approvals", func(r chi.Router) {
+				r.Get("/", h.BuyerHandler.ListApprovals)
+				r.Post("/", h.BuyerHandler.CreateApproval)
+				r.Post("/{id}/approve", h.BuyerHandler.ApproveApproval)
+				r.Post("/{id}/consume", h.BuyerHandler.ConsumeApproval)
+				r.Post("/{id}/revoke", h.BuyerHandler.RevokeApproval)
+			})
+			r.Get("/controls/halt", h.BuyerHandler.Halt)
+			r.Post("/controls/halt", h.BuyerHandler.Halt)
+		}
 
 		// Dashboard & Analytics
 		r.Get("/dashboard/summary", h.AnalyticsHandler.DashboardSummary)

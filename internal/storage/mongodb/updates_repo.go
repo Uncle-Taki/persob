@@ -10,11 +10,13 @@ import (
 )
 
 type UpdatesRepo struct {
+	db   *DB
 	coll *mongo.Collection
 }
 
 func NewUpdatesRepo(db *DB) *UpdatesRepo {
 	return &UpdatesRepo{
+		db:   db,
 		coll: db.Database.Collection("telegram_updates"),
 	}
 }
@@ -22,6 +24,9 @@ func NewUpdatesRepo(db *DB) *UpdatesRepo {
 func (r *UpdatesRepo) SaveUpdate(ctx context.Context, update *domain.TelegramUpdate) error {
 	if update.ReceivedAt.IsZero() {
 		update.ReceivedAt = time.Now()
+	}
+	if update.ExpiresAt == nil {
+		update.ExpiresAt = r.db.expiryFrom(update.ReceivedAt)
 	}
 	_, err := r.coll.InsertOne(ctx, update)
 	if err != nil {

@@ -76,6 +76,11 @@ var ErrSourceForbidden = errors.New("administrator access required")
 // Soft removal preserves listing, grant-audit and historical provenance. Clearing
 // grants and changing their version prevents stale admin forms restoring access.
 func (r *TelegramSourceRepo) DeleteWorkspace(ctx context.Context, id uuid.UUID, actor uuid.UUID) error {
+	releaseBoundary, err := r.db.SendBoundaryLock(ctx, true)
+	if err != nil {
+		return err
+	}
+	defer releaseBoundary.Release()
 	tx, err := r.db.Pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -102,6 +107,32 @@ func (r *TelegramSourceRepo) DeleteWorkspace(ctx context.Context, id uuid.UUID, 
 	}
 	if result.RowsAffected() == 0 {
 		return errors.New("source not found")
+	}
+	if _, err = tx.Exec(ctx, `UPDATE action_approvals a SET status='revoked',revoked_at=NOW()
+		FROM conversations c JOIN offers o ON o.id=c.offer_id
+		WHERE a.conversation_id=c.id AND o.source_id=$1
+		  AND a.revoked_at IS NULL AND a.status IN ('pending','approved','used')`, id); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `UPDATE conversations c SET invalidated_at=COALESCE(c.invalidated_at,NOW()),
+		draft_key=NULL,invalidated_reason='source_removed',approved_at=NULL,approval_expires_at=NULL,
+		approval_action_id=NULL,approval_action_digest='',approval_requirement_id=NULL,approval_requirement_version=NULL,
+		version=c.version+1,updated_at=NOW()
+		FROM offers o WHERE c.offer_id=o.id AND o.source_id=$1 AND c.invalidated_at IS NULL`, id); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `UPDATE outbound_messages SET status='cancelled',cancel_reason='source_removed',claimed_at=NULL,
+		last_error='Source removed'
+		WHERE conversation_id IN (SELECT c.id FROM conversations c JOIN offers o ON o.id=c.offer_id WHERE o.source_id=$1)
+		AND (status IN ('queued','failed') OR (status='sending' AND send_started_at IS NULL))`, id); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `UPDATE outbound_messages m SET status='uncertain',uncertain_reason='source_removed_during_send',
+		last_error='Delivery outcome requires review'
+		FROM conversations c JOIN offers o ON o.id=c.offer_id
+		WHERE m.conversation_id=c.id AND o.source_id=$1
+		  AND m.status='sending' AND m.send_started_at IS NOT NULL`, id); err != nil {
+		return err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE source_crawls SET status='cancelled',claim_token=NULL,lease_until=NULL,updated_at=NOW()
  WHERE source_id=$1 AND status IN ('queued','running','waiting','paused')`, id); err != nil {

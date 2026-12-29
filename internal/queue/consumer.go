@@ -122,10 +122,34 @@ func (c *Consumer) processOne(ctx context.Context, msg redis.XMessage, handler M
 	defer ackCancel()
 	return c.client.Rdb.XAck(ackCtx, c.streamKey, c.groupName, msg.ID).Err()
 }
+
+// deadLetter stores only identity and failure metadata. Raw text, sender
+// details and the original payload stay in MongoDB, where retention and access
+// policy apply, instead of being copied into an unaudited Redis tombstone.
 func (c *Consumer) deadLetter(ctx context.Context, msg redis.XMessage, reason string) error {
-	raw, _ := json.Marshal(msg.Values)
-	script := `local p=redis.call('XPENDING',KEYS[1],ARGV[1],ARGV[2],ARGV[2],1); if #p==0 then return 0 end; redis.call('XADD',KEYS[2],'*','original_id',ARGV[2],'group',ARGV[1],'reason',ARGV[3],'entry',ARGV[4]); return redis.call('XACK',KEYS[1],ARGV[1],ARGV[2])`
-	if err := c.client.Rdb.Eval(ctx, script, []string{c.streamKey, c.streamKey + ":dead"}, c.groupName, msg.ID, reason, string(raw)).Err(); err != nil {
+	args := []interface{}{c.groupName, msg.ID, "original_id", msg.ID, "group", c.groupName, "reason", reason}
+	if raw, ok := msg.Values["payload"].(string); ok {
+		var payload StreamPayload
+		if json.Unmarshal([]byte(raw), &payload) == nil {
+			args = append(args, "chat_id", payload.TelegramChatID, "msg_id", payload.TelegramMessageID)
+			revision := payload.MessageDate
+			if payload.Message != nil {
+				revision = payload.Message.MessageDate
+				if payload.Message.EditedDate != nil {
+					revision = *payload.Message.EditedDate
+				}
+			}
+			if !revision.IsZero() {
+				args = append(args, "revision_at", revision.UTC().Format(time.RFC3339Nano))
+			}
+		}
+	}
+	script := `local p=redis.call('XPENDING',KEYS[1],ARGV[1],ARGV[2],ARGV[2],1); if #p==0 then return 0 end
+local args={'XADD',KEYS[2],'*'}
+for i=3,#ARGV do table.insert(args,ARGV[i]) end
+redis.call(unpack(args))
+return redis.call('XACK',KEYS[1],ARGV[1],ARGV[2])`
+	if err := c.client.Rdb.Eval(ctx, script, []string{c.streamKey, c.streamKey + ":dead"}, args...).Err(); err != nil {
 		return fmt.Errorf("dead-letter: %w", err)
 	}
 	slog.Error("message dead-lettered", "id", msg.ID, "reason", reason)

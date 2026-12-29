@@ -30,11 +30,17 @@ type crawlHistoryPage struct {
 }
 
 type crawlRunner struct {
-	jobs   crawlJobs
-	source func(context.Context, uuid.UUID) (*domain.TelegramSource, error)
-	fetch  func(context.Context, *domain.TelegramSource, int) (crawlHistoryPage, error)
-	ingest func(context.Context, *domain.TelegramSource, tg.Entities, *tg.Message) (domain.IngestOutcome, error)
+	jobs        crawlJobs
+	source      func(context.Context, uuid.UUID) (*domain.TelegramSource, error)
+	fetch       func(context.Context, *domain.TelegramSource, int) (crawlHistoryPage, error)
+	fetchLinked func(context.Context, *domain.TelegramSource, int) (crawlHistoryPage, error)
+	ingest      func(context.Context, *domain.TelegramSource, tg.Entities, *tg.Message) (domain.IngestOutcome, error)
 }
+
+var (
+	ErrLinkedHistoryUnavailable = errors.New("linked discussion history is unavailable; re-resolve the source")
+	errHistoryNotAdvancing      = errors.New("history pagination did not advance")
+)
 
 func (c *Collector) runHistoryCrawls(ctx context.Context) {
 	if c.telegramSourceRepo == nil {
@@ -42,7 +48,7 @@ func (c *Collector) runHistoryCrawls(ctx context.Context) {
 	}
 	runner := crawlRunner{
 		jobs: c.telegramSourceRepo.Crawls(), source: c.telegramSourceRepo.GetByID,
-		fetch: c.fetchCrawlPage, ingest: c.ingestCrawlMessage,
+		fetch: c.fetchCrawlPage, fetchLinked: c.fetchLinkedCrawlPage, ingest: c.ingestCrawlMessage,
 	}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -55,6 +61,81 @@ func (c *Collector) runHistoryCrawls(ctx context.Context) {
 			return
 		case <-ticker.C:
 		}
+	}
+}
+
+type crawlPageResult struct {
+	offset   int
+	progress domain.CrawlProgress
+	complete bool
+}
+
+// consumePage stores every item before advancing its peer cursor. A stalled
+// page fails the job instead of certifying history that was never reached.
+func (r *crawlRunner) consumePage(ctx context.Context, job *domain.SourceCrawl, source *domain.TelegramSource, page crawlHistoryPage, offset int) (crawlPageResult, error) {
+	result := crawlPageResult{offset: offset, complete: len(page.messages) == 0}
+	for _, item := range page.messages {
+		// Service and deleted placeholders also advance pagination. Otherwise a
+		// service-only page can loop forever without reaching older messages.
+		if id := item.GetID(); id > 0 && (result.offset == 0 || id < result.offset) {
+			result.offset = id
+		}
+		if ok, err := r.jobs.Renew(ctx, job); err != nil || !ok {
+			return result, err
+		}
+		result.progress.Scanned++
+		msg, ok := item.(*tg.Message)
+		if !ok {
+			result.progress.SkippedCount++
+			continue
+		}
+		published := time.Unix(int64(msg.Date), 0).UTC()
+		if result.progress.OldestAt == nil || published.Before(*result.progress.OldestAt) {
+			result.progress.OldestAt = &published
+		}
+		if published.Before(job.StartAt) {
+			result.complete = true
+			result.progress.SkippedCount++
+			continue
+		}
+		if published.After(job.EndAt) {
+			result.progress.SkippedCount++
+			continue
+		}
+		// History never returns deleted messages. Recording every message that
+		// still exists lets a completed recovery crawl retire offers whose source
+		// message is absent, without guessing from a short page.
+		if observed := crawlObservationID(source, msg); observed != "" {
+			job.ObservedMessageIDs = append(job.ObservedMessageIDs, observed)
+		}
+		outcome, err := r.ingest(ctx, source, page.entities, msg)
+		if err != nil {
+			return result, err
+		}
+		switch outcome {
+		case domain.IngestInserted:
+			result.progress.NewCount++
+		case domain.IngestUpdated:
+			result.progress.UpdatedCount++
+		default:
+			result.progress.SkippedCount++
+		}
+	}
+	// Do not infer exhaustion from a short page: Telegram may return fewer
+	// messages than requested while older accessible history still exists.
+	if !result.complete && (result.offset == 0 || (offset != 0 && result.offset >= offset)) {
+		return result, errHistoryNotAdvancing
+	}
+	return result, nil
+}
+
+func addCrawlProgress(dst *domain.CrawlProgress, src domain.CrawlProgress) {
+	dst.Scanned += src.Scanned
+	dst.NewCount += src.NewCount
+	dst.UpdatedCount += src.UpdatedCount
+	dst.SkippedCount += src.SkippedCount
+	if src.OldestAt != nil && (dst.OldestAt == nil || src.OldestAt.Before(*dst.OldestAt)) {
+		dst.OldestAt = src.OldestAt
 	}
 }
 
@@ -73,61 +154,53 @@ func (r *crawlRunner) runOne(ctx context.Context) error {
 	if ok, err := r.jobs.Renew(pageCtx, job); err != nil || !ok {
 		return err
 	}
-	page, err := r.fetch(pageCtx, source, job.OffsetID)
-	if err != nil {
-		return r.recordError(ctx, job, err)
-	}
+
 	progress := domain.CrawlProgress{}
 	offset := job.OffsetID
-	complete := len(page.messages) == 0
-	for _, item := range page.messages {
-		// Service and deleted placeholders also advance pagination. Otherwise a
-		// service-only page can loop forever without reaching older messages.
-		if id := item.GetID(); id > 0 && (offset == 0 || id < offset) {
-			offset = id
-		}
-		if ok, err := r.jobs.Renew(pageCtx, job); err != nil || !ok {
-			return err
-		}
-		progress.Scanned++
-		msg, ok := item.(*tg.Message)
-		if !ok {
-			progress.SkippedCount++
-			continue
-		}
-		published := time.Unix(int64(msg.Date), 0).UTC()
-		if progress.OldestAt == nil || published.Before(*progress.OldestAt) {
-			progress.OldestAt = &published
-		}
-		if published.Before(job.StartAt) {
-			complete = true
-			progress.SkippedCount++
-			continue
-		}
-		if published.After(job.EndAt) {
-			progress.SkippedCount++
-			continue
-		}
-		outcome, err := r.ingest(pageCtx, source, page.entities, msg)
+	parentComplete := job.ParentComplete
+	if !parentComplete {
+		page, err := r.fetch(pageCtx, source, job.OffsetID)
 		if err != nil {
 			return r.recordError(ctx, job, err)
 		}
-		switch outcome {
-		case domain.IngestInserted:
-			progress.NewCount++
-		case domain.IngestUpdated:
-			progress.UpdatedCount++
-		default:
-			progress.SkippedCount++
+		result, err := r.consumePage(pageCtx, job, source, page, job.OffsetID)
+		if errors.Is(err, errHistoryNotAdvancing) {
+			_, failErr := r.jobs.Fail(ctx, job, "History pagination did not advance. Retry after checking source access.")
+			return failErr
+		}
+		if err != nil {
+			return r.recordError(ctx, job, err)
+		}
+		offset, parentComplete = result.offset, result.complete
+		addCrawlProgress(&progress, result.progress)
+	}
+
+	linkedComplete := true
+	if source.LinkedDiscussionPeerID != nil {
+		linkedComplete = job.LinkedComplete
+		if !linkedComplete {
+			if r.fetchLinked == nil || source.LinkedDiscussionAccessHash == 0 {
+				return r.recordError(ctx, job, ErrLinkedHistoryUnavailable)
+			}
+			page, err := r.fetchLinked(pageCtx, source, job.LinkedOffsetID)
+			if err != nil {
+				return r.recordError(ctx, job, err)
+			}
+			result, err := r.consumePage(pageCtx, job, source, page, job.LinkedOffsetID)
+			if errors.Is(err, errHistoryNotAdvancing) {
+				_, failErr := r.jobs.Fail(ctx, job, "Linked discussion history pagination did not advance. Retry after checking source access.")
+				return failErr
+			}
+			if err != nil {
+				return r.recordError(ctx, job, err)
+			}
+			job.LinkedOffsetID, linkedComplete = result.offset, result.complete
+			addCrawlProgress(&progress, result.progress)
 		}
 	}
-	// Do not infer exhaustion from a short page: Telegram may return fewer
-	// messages than requested while older accessible history still exists.
-	if !complete && (offset == 0 || (job.OffsetID != 0 && offset >= job.OffsetID)) {
-		_, err = r.jobs.Fail(ctx, job, "History pagination did not advance. Retry after checking source access.")
-		return err
-	}
-	_, err = r.jobs.CommitPage(pageCtx, job, offset, progress, complete)
+
+	job.ParentComplete, job.LinkedComplete = parentComplete, linkedComplete
+	_, err = r.jobs.CommitPage(pageCtx, job, offset, progress, parentComplete && linkedComplete)
 	return err
 }
 
@@ -136,6 +209,10 @@ func (r *crawlRunner) recordError(ctx context.Context, job *domain.SourceCrawl, 
 		// Shutdown leaves the last complete page checkpoint intact. Another
 		// gateway invocation can reclaim the expired lease.
 		return ctx.Err()
+	}
+	if errors.Is(cause, ErrLinkedHistoryUnavailable) {
+		_, err := r.jobs.Fail(ctx, job, "Linked discussion history is not available. Re-resolve the source with an account that can read both peers.")
+		return err
 	}
 	if delay, ok := tgerr.AsFloodWait(cause); ok {
 		_, err := r.jobs.Defer(ctx, job, max(delay, time.Second), "Telegram rate limit; collection will resume automatically.")
@@ -162,9 +239,33 @@ func sourceInputPeer(s *domain.TelegramSource) tg.InputPeerClass {
 	return &tg.InputPeerChannel{ChannelID: -s.TelegramPeerID - 1000000000000, AccessHash: s.TelegramAccessHash}
 }
 
+func linkedInputPeer(s *domain.TelegramSource) (tg.InputPeerClass, error) {
+	if s.LinkedDiscussionPeerID == nil || *s.LinkedDiscussionPeerID == 0 || s.LinkedDiscussionAccessHash == 0 {
+		return nil, ErrLinkedHistoryUnavailable
+	}
+	return &tg.InputPeerChannel{ChannelID: -*s.LinkedDiscussionPeerID - 1000000000000, AccessHash: s.LinkedDiscussionAccessHash}, nil
+}
+
+// crawlObservationID mirrors the processor's source_message_id identity. Only
+// messages belonging to the configured parent or its linked discussion count;
+// a history page cannot assert that an unrelated peer's message was observed.
+func crawlObservationID(source *domain.TelegramSource, msg *tg.Message) string {
+	peerID := extractPeerID(msg.PeerID)
+	if peerID == 0 {
+		return ""
+	}
+	if peerID != source.TelegramPeerID && (source.LinkedDiscussionPeerID == nil || *source.LinkedDiscussionPeerID != peerID) {
+		return ""
+	}
+	return fmt.Sprintf("%d_%d", peerID, msg.ID)
+}
+
 // Both automatic recovery and explicit crawls share the account's history RPC
 // gate, including FloodWait cooldowns, without blocking live update callbacks.
 func (c *Collector) getHistory(ctx context.Context, req *tg.MessagesGetHistoryRequest) (tg.MessagesMessagesClass, error) {
+	if c.historyFn != nil {
+		return c.historyFn(ctx, req)
+	}
 	c.historyMu.Lock()
 	defer c.historyMu.Unlock()
 	if wait := time.Until(c.historyNotBefore); wait > 0 {
@@ -191,7 +292,19 @@ func (c *Collector) getHistory(ctx context.Context, req *tg.MessagesGetHistoryRe
 }
 
 func (c *Collector) fetchCrawlPage(ctx context.Context, source *domain.TelegramSource, offset int) (crawlHistoryPage, error) {
-	response, err := c.getHistory(ctx, &tg.MessagesGetHistoryRequest{Peer: sourceInputPeer(source), OffsetID: offset, Limit: 100})
+	return c.fetchCrawlPeer(ctx, sourceInputPeer(source), offset)
+}
+
+func (c *Collector) fetchLinkedCrawlPage(ctx context.Context, source *domain.TelegramSource, offset int) (crawlHistoryPage, error) {
+	peer, err := linkedInputPeer(source)
+	if err != nil {
+		return crawlHistoryPage{}, err
+	}
+	return c.fetchCrawlPeer(ctx, peer, offset)
+}
+
+func (c *Collector) fetchCrawlPeer(ctx context.Context, peer tg.InputPeerClass, offset int) (crawlHistoryPage, error) {
+	response, err := c.getHistory(ctx, &tg.MessagesGetHistoryRequest{Peer: peer, OffsetID: offset, Limit: 100})
 	if err != nil {
 		return crawlHistoryPage{}, err
 	}
@@ -221,19 +334,14 @@ func (c *Collector) fetchCrawlPage(ctx context.Context, source *domain.TelegramS
 }
 
 func (c *Collector) ingestCrawlMessage(ctx context.Context, source *domain.TelegramSource, entities tg.Entities, msg *tg.Message) (domain.IngestOutcome, error) {
-	if extractPeerID(msg.PeerID) != source.TelegramPeerID || (msg.Out && !allowOutgoingSourceMessage(c.cfg.Environment, msg.PeerID)) {
+	peerID := extractPeerID(msg.PeerID)
+	isLinked := source.LinkedDiscussionPeerID != nil && *source.LinkedDiscussionPeerID == peerID
+	if (peerID != source.TelegramPeerID && !isLinked) || (msg.Out && !allowOutgoingSourceMessage(c.cfg.Environment, msg.PeerID)) {
 		return domain.IngestUnchanged, nil
 	}
 	if err := c.cacheEntities(ctx, entities); err != nil {
 		return "", err
 	}
-	adapted, err := GetIngestionAdapter(source.SourceType, false).AdaptMessage(ctx, entities, msg, source)
-	if err != nil {
-		return "", err
-	}
-	if msg.EditDate != 0 {
-		edited := time.Unix(int64(msg.EditDate), 0).UTC()
-		adapted.EditedDate = &edited
-	}
-	return c.processIncomingMessageWithOutcome(ctx, adapted)
+	outcome, _, err := c.ingestSourceMessage(ctx, source, entities, msg, peerID, msg.EditDate != 0)
+	return outcome, err
 }

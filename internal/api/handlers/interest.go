@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/perso/perso-mind/internal/api/httputil"
 	"github.com/perso/perso-mind/internal/domain"
+	"github.com/perso/perso-mind/internal/policy"
 	"github.com/perso/perso-mind/internal/storage/postgres"
 )
 
@@ -48,20 +49,9 @@ func (h *InterestHandler) Create(w http.ResponseWriter, r *http.Request) {
 		httputil.RespondError(w, http.StatusBadRequest, "product_id is required")
 		return
 	}
-	if req.MaxPriceAmount != nil && *req.MaxPriceAmount < 0 {
-		httputil.RespondError(w, http.StatusBadRequest, "max_price_amount must be nonnegative")
+	if err := policy.ValidateInterestTerms(req.MaxPriceAmount, req.MinQuantity, req.RequiredAttributes, req.PriceBasis); err != nil {
+		httputil.RespondError(w, http.StatusBadRequest, err.Error())
 		return
-	}
-	if req.MinQuantity != nil && *req.MinQuantity <= 0 {
-		httputil.RespondError(w, http.StatusBadRequest, "min_quantity must be positive")
-		return
-	}
-	if req.RequiredAttributes != nil {
-		var attrs map[string]any
-		if json.Unmarshal(req.RequiredAttributes, &attrs) != nil {
-			httputil.RespondError(w, http.StatusBadRequest, "required_attributes must be a JSON object")
-			return
-		}
 	}
 
 	// Verify product exists
@@ -78,6 +68,7 @@ func (h *InterestHandler) Create(w http.ResponseWriter, r *http.Request) {
 		SellEnabled:        false, // Phase 1: false
 		BuyEnabled:         true,  // Phase 1: true
 		MaxPriceAmount:     req.MaxPriceAmount,
+		PriceBasis:         req.PriceBasis,
 		MinQuantity:        req.MinQuantity,
 		PreferredCity:      req.PreferredCity,
 		RequiredAttributes: req.RequiredAttributes,
@@ -104,20 +95,13 @@ func (h *InterestHandler) Update(w http.ResponseWriter, r *http.Request) {
 		httputil.RespondError(w, http.StatusBadRequest, "Invalid request body")
 		return
 	}
-	if req.MaxPriceAmount != nil && *req.MaxPriceAmount < 0 {
-		httputil.RespondError(w, http.StatusBadRequest, "max_price_amount must be nonnegative")
-		return
+	basis := ""
+	if req.PriceBasis != nil {
+		basis = *req.PriceBasis
 	}
-	if req.MinQuantity != nil && *req.MinQuantity <= 0 {
-		httputil.RespondError(w, http.StatusBadRequest, "min_quantity must be positive")
+	if err := policy.ValidateInterestTerms(req.MaxPriceAmount, req.MinQuantity, req.RequiredAttributes, basis); err != nil {
+		httputil.RespondError(w, http.StatusBadRequest, err.Error())
 		return
-	}
-	if req.RequiredAttributes != nil {
-		var attrs map[string]any
-		if json.Unmarshal(req.RequiredAttributes, &attrs) != nil {
-			httputil.RespondError(w, http.StatusBadRequest, "required_attributes must be a JSON object")
-			return
-		}
 	}
 	item, err := h.interestRepo.Update(r.Context(), id, userID, req)
 	if err != nil {

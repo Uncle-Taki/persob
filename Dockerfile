@@ -1,16 +1,17 @@
 # ==========================================
 # Build Stage
 # ==========================================
-FROM golang:1.26.11-alpine AS builder
+FROM golang:1.26.12-alpine@sha256:d34389256c71ba781b9caf896befc399bc5327885fe91de8d3edf449a6c04b2c AS builder
 
 WORKDIR /app
 
-ENV GOTOOLCHAIN=auto
-ARG ALPINE_MIRROR=https://mirrors.aliyun.com/alpine
-ARG GOPROXY=https://goproxy.cn,direct
+ENV GOTOOLCHAIN=local
+ARG ALPINE_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/alpine
+ARG GOPROXY=https://goproxy.io,direct
 ENV GOPROXY=${GOPROXY}
-RUN sed -i "s#https://dl-cdn.alpinelinux.org/alpine#${ALPINE_MIRROR}#g" /etc/apk/repositories && \
-    apk add --no-cache git ca-certificates tzdata
+RUN sed -i -e "s#https://dl-cdn.alpinelinux.org/alpine#${ALPINE_MIRROR}#g" -e "s#https://cdn.alpinelinux.org#${ALPINE_MIRROR}#g" /etc/apk/repositories && \
+    apk update && apk upgrade --no-cache && apk add --no-cache git ca-certificates tzdata && \
+    rm -rf /var/cache/apk/*
 
 COPY go.mod go.sum ./
 RUN go mod download
@@ -23,12 +24,13 @@ RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /app/bin/perso ./cmd/p
 # ==========================================
 # Runtime Stage
 # ==========================================
-FROM alpine:3.24.4
+FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
 # Refresh the runtime layer's Alpine packages before installing application dependencies.
-ARG ALPINE_MIRROR=https://mirrors.aliyun.com/alpine
-RUN sed -i "s#https://dl-cdn.alpinelinux.org/alpine#${ALPINE_MIRROR}#g" /etc/apk/repositories && \
-    apk upgrade --no-cache && apk add --no-cache ca-certificates tzdata
+ARG ALPINE_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/alpine
+RUN sed -i -e "s#https://dl-cdn.alpinelinux.org/alpine#${ALPINE_MIRROR}#g" -e "s#https://cdn.alpinelinux.org#${ALPINE_MIRROR}#g" /etc/apk/repositories && \
+    apk update && apk upgrade --no-cache && apk add --no-cache ca-certificates tzdata && \
+    rm -rf /var/cache/apk/*
 
 # Create non-root user
 RUN addgroup -g 10001 -S perso && \

@@ -69,13 +69,14 @@ func database(t *testing.T, migrate bool) *postgres.DB {
 	}
 	return db
 }
-func router(s *identity.Service) http.Handler {
+func router(s *identity.Service) http.Handler { return routerWithOutreach(s, false) }
+func routerWithOutreach(s *identity.Service, outreach bool) http.Handler {
 	r := chi.NewRouter()
 	r.Post("/api/v1/auth/login", s.Login)
 	r.Group(func(r chi.Router) {
 		r.Use(s.Middleware)
 		r.Use(s.Marketplace)
-		r.Get("/api/v1/session", func(w http.ResponseWriter, r *http.Request) { s.Session(w, r, false) })
+		r.Get("/api/v1/session", func(w http.ResponseWriter, r *http.Request) { s.Session(w, r, outreach) })
 		r.Post("/api/v1/auth/logout", s.Logout)
 		r.Get("/api/v1/me", s.Me)
 		r.Patch("/api/v1/me", s.Profile)
@@ -397,4 +398,29 @@ func mustURL(t *testing.T, raw string) *url.URL {
 		t.Fatal(err)
 	}
 	return u
+}
+
+func TestSessionExposesOutreachConfigurationToAuthorizedBuyers(t *testing.T) {
+	_, service, _, owner := setup(t)
+	create(t, owner, "outreachbuyer", "buyer")
+	enabled := httptest.NewServer(routerWithOutreach(service, true))
+	t.Cleanup(enabled.Close)
+	for _, name := range []string{"owner", "outreachbuyer"} {
+		browser := newBrowser(enabled.URL)
+		browser.login(t, name, password)
+		data := browser.request(t, "GET", "/api/v1/session", nil, 200)
+		var flag bool
+		if err := json.Unmarshal(data["outreach_enabled"], &flag); err != nil || !flag {
+			t.Fatalf("%s session outreach_enabled = %s, err=%v; want true", name, data["outreach_enabled"], err)
+		}
+	}
+	disabled := httptest.NewServer(routerWithOutreach(service, false))
+	t.Cleanup(disabled.Close)
+	browser := newBrowser(disabled.URL)
+	browser.login(t, "outreachbuyer", password)
+	data := browser.request(t, "GET", "/api/v1/session", nil, 200)
+	var flag bool
+	if err := json.Unmarshal(data["outreach_enabled"], &flag); err != nil || flag {
+		t.Fatalf("disabled session outreach_enabled = %s, err=%v; want false", data["outreach_enabled"], err)
+	}
 }

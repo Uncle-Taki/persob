@@ -114,9 +114,9 @@ func main() {
 		}
 	}
 
-	mongoDB, err := mongodb.Connect(ctx, cfg.MongoURI, cfg.MongoDB)
+	mongoDB, err := mongodb.ConnectPrepared(ctx, cfg.MongoURI, cfg.MongoDB, cfg.RetentionDays)
 	if err != nil {
-		fatal("connect MongoDB: %v", err)
+		fatal("connect prepared MongoDB: %v", err)
 	}
 	defer mongoDB.Close(context.Background())
 	messages := mongodb.NewMessagesRepo(mongoDB)
@@ -128,9 +128,6 @@ func main() {
 			fatal("connect Redis: %v", err)
 		}
 		defer redisClient.Close()
-		if err := redisClient.EnsureConsumerGroup(ctx, cfg.RedisStreamKey, cfg.RedisConsumerGroup); err != nil {
-			fatal("ensure worker consumer group: %v", err)
-		}
 		producer = queue.NewProducer(redisClient, cfg.RedisStreamKey)
 	}
 

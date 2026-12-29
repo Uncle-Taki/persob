@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/perso/perso-mind/internal/domain"
@@ -31,6 +30,22 @@ func covConversation(t *testing.T, db *postgres.DB, sellerID int64, source strin
 		PriceAmount: &am, PriceCurrency: domain.CurrencyToman, SourceRevisionAt: covNow,
 	}); err != nil {
 		t.Fatalf("create offer: %v", err)
+	}
+	// Private answers require exact source provenance and a live contact grant.
+	// Give the fixture one so SaveProgress can enforce the approved retention.
+	src := &domain.TelegramSource{OwnerID: covOwnerID, TelegramPeerID: -9000000000000 - sellerID,
+		Title: "conversation fixture", SourceType: domain.TelegramSourceTypeSupergroup,
+		DetectedType: domain.TelegramSourceTypeSupergroup, IsActive: true,
+		IngestionStatus: domain.IngestionStatusActive}
+	if err := postgres.NewTelegramSourceRepo(db).Create(ctx, src); err != nil {
+		t.Fatalf("create source: %v", err)
+	}
+	if _, err := db.Pool.Exec(ctx, "UPDATE offers SET source_id=$1 WHERE id=$2", src.ID, offerID); err != nil {
+		t.Fatalf("bind offer source: %v", err)
+	}
+	if _, err := db.Pool.Exec(ctx, `INSERT INTO source_permissions(source_id,purpose,retention_days,contact_basis,approved_by,expires_at)
+		VALUES($1,'contact',30,'synthetic fixture consent',$2,NOW()+INTERVAL '30 days')`, src.ID, covOwnerID); err != nil {
+		t.Fatalf("grant contact: %v", err)
 	}
 	var convProduct *uuid.UUID
 	if withProduct {
@@ -242,18 +257,17 @@ func TestCovConversationApprove(t *testing.T) {
 	covUser(t, db, covOwnerID, "owner")
 	c := covConversation(t, db, 11, "approve", 100, false)
 
-	if err := repo.Approve(ctx, c.ID, covOwnerID); err != nil {
-		t.Fatalf("approve: %v", err)
+	// The pre-binding entry point must not create an approval that dispatch
+	// could later execute under an arbitrary Telegram account.
+	if err := repo.Approve(ctx, c.ID, covOwnerID); err == nil {
+		t.Fatal("unbound approval was accepted")
 	}
 	got, _ := repo.GetByID(ctx, c.ID)
-	if got.State != domain.ConvStateActive {
-		t.Fatalf("expected ACTIVE, got %s", got.State)
+	if got.State != c.State {
+		t.Fatalf("unbound approval changed state to %s", got.State)
 	}
-	if got.ApprovedByUserID == nil || *got.ApprovedByUserID != covOwnerID {
-		t.Fatalf("approver mismatch: %+v", got)
-	}
-	if got.ApprovedAt == nil {
-		t.Fatal("expected approved_at set")
+	if got.ApprovedByUserID != nil || got.ApprovedAt != nil {
+		t.Fatalf("unbound approval recorded approver: %+v", got)
 	}
 }
 
@@ -452,7 +466,9 @@ func TestCovConversationSaveProgressPriceIntake(t *testing.T) {
 	repo := postgres.NewConversationRepo(db)
 	covUser(t, db, covOwnerID, "owner")
 	c := covConversation(t, db, 33, "sp-price", 100, true)
-	// The offer create already recorded one observation; the intake adds one more.
+	// The offer create already recorded one observation. A private answer is a
+	// conversation-scoped claim, so it must not rewrite or re-observe the
+	// shared listing.
 
 	// Consent granted with a typed integer price (toman), new currency.
 	c.ConsentGranted = true
@@ -468,36 +484,43 @@ func TestCovConversationSaveProgressPriceIntake(t *testing.T) {
 		"warranty_until":     "2027-01-01",
 		"expiration_date":    "",
 	}
-	if err := repo.SaveProgress(ctx, c, ""); err != nil {
+	fields := []string{"price_amount", "price_currency", "seller_city", "condition", "manufacturer", "branded", "warranty_until"}
+	claimCtx := postgres.WithInboundAccount(ctx, 7001, c.SellerID, 9001, "private answer")
+	claimCtx = postgres.WithClaimFields(claimCtx, fields)
+	if err := repo.SaveProgress(claimCtx, c, ""); err != nil {
 		t.Fatalf("save progress price: %v", err)
 	}
 	var price int64
-	var currency, city, cond, mfr string
-	var brandedKnown, warrantyKnown bool
-	var warranty *time.Time
-	if err := db.Pool.QueryRow(ctx, `SELECT price_amount, price_currency, seller_city, condition, manufacturer, branded_known, warranty_known, warranty_until FROM offers WHERE id=$1`, *c.OfferID).Scan(&price, &currency, &city, &cond, &mfr, &brandedKnown, &warrantyKnown, &warranty); err != nil {
+	var currency string
+	if err := db.Pool.QueryRow(ctx, `SELECT price_amount, price_currency FROM offers WHERE id=$1`, *c.OfferID).Scan(&price, &currency); err != nil {
 		t.Fatal(err)
 	}
-	if price != 150 || currency != string(domain.CurrencyRial) {
-		t.Fatalf("price mismatch: %d / %s", price, currency)
+	if price != 100 || currency != string(domain.CurrencyToman) {
+		t.Fatalf("private answer overwrote shared listing: %d / %s", price, currency)
 	}
-	if city != "Shiraz" || cond != string(domain.ConditionUsedGood) || mfr != "Apple Inc" {
-		t.Fatalf("intake fields mismatch: %q / %q / %q", city, cond, mfr)
-	}
-	if !brandedKnown || !warrantyKnown {
-		t.Fatalf("known flags not set: %v / %v", brandedKnown, warrantyKnown)
-	}
-	// A price observation must have been recorded (price changed 100->150),
-	// on top of the one created when the offer itself was inserted.
-	var obs, intakeObs int
-	if err := db.Pool.QueryRow(ctx, "SELECT COUNT(*) FROM price_observations WHERE offer_id=$1", *c.OfferID).Scan(&obs); err != nil {
+	var claims int
+	if err := db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM conversation_claims
+		WHERE conversation_id=$1 AND provenance='seller_reply' AND source_message_id=9001 AND telegram_account_id=7001`,
+		c.ID).Scan(&claims); err != nil {
 		t.Fatal(err)
 	}
+	if claims != len(fields) {
+		t.Fatalf("private claims = %d, want %d", claims, len(fields))
+	}
+	var claimedPrice string
+	if err := db.Pool.QueryRow(ctx, `SELECT value::text FROM conversation_claims
+		WHERE conversation_id=$1 AND field='price_amount'`, c.ID).Scan(&claimedPrice); err != nil {
+		t.Fatal(err)
+	}
+	if claimedPrice != "150" {
+		t.Fatalf("claimed price = %s, want 150", claimedPrice)
+	}
+	var intakeObs int
 	if err := db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM price_observations WHERE offer_id=$1 AND revision_hash LIKE 'intake:%'`, *c.OfferID).Scan(&intakeObs); err != nil {
 		t.Fatal(err)
 	}
-	if obs != 2 || intakeObs != 1 {
-		t.Fatalf("expected 2 observations with 1 intake, got %d / %d", obs, intakeObs)
+	if intakeObs != 0 {
+		t.Fatalf("private answer created %d shared price observations", intakeObs)
 	}
 }
 
@@ -508,11 +531,13 @@ func TestCovConversationSaveProgressPriceJSONNumber(t *testing.T) {
 	covUser(t, db, covOwnerID, "owner")
 	c := covConversation(t, db, 34, "sp-jsonnum", 100, true)
 
-	// json.Number price with empty currency (defaults to Toman).
+	// json.Number is stored as a typed claim; the shared offer is unchanged.
 	c.ConsentGranted = true
 	c.State = domain.ConvStateActive
 	c.CollectedData = map[string]any{"price_amount": json.Number("175")}
-	if err := repo.SaveProgress(ctx, c, ""); err != nil {
+	claimCtx := postgres.WithInboundAccount(ctx, 7001, c.SellerID, 9002, "private answer")
+	claimCtx = postgres.WithClaimFields(claimCtx, []string{"price_amount"})
+	if err := repo.SaveProgress(claimCtx, c, ""); err != nil {
 		t.Fatalf("save progress json number: %v", err)
 	}
 	var price int64
@@ -520,67 +545,95 @@ func TestCovConversationSaveProgressPriceJSONNumber(t *testing.T) {
 	if err := db.Pool.QueryRow(ctx, `SELECT price_amount, price_currency FROM offers WHERE id=$1`, *c.OfferID).Scan(&price, &currency); err != nil {
 		t.Fatal(err)
 	}
-	if price != 175 || currency != string(domain.CurrencyToman) {
-		t.Fatalf("json number price mismatch: %d / %s", price, currency)
+	if price != 100 || currency != string(domain.CurrencyToman) {
+		t.Fatalf("json number answer mutated listing: %d / %s", price, currency)
+	}
+	var claimed string
+	if err := db.Pool.QueryRow(ctx, `SELECT value::text FROM conversation_claims WHERE conversation_id=$1 AND field='price_amount'`, c.ID).Scan(&claimed); err != nil {
+		t.Fatal(err)
+	}
+	if claimed != "175" {
+		t.Fatalf("claimed json number = %s, want 175", claimed)
 	}
 }
 
-func TestCovConversationSaveProgressPriceErrors(t *testing.T) {
+func TestCovConversationSaveProgressMalformedClaimsStayPrivate(t *testing.T) {
 	db := covDB(t, true)
 	ctx := context.Background()
 	repo := postgres.NewConversationRepo(db)
 	covUser(t, db, covOwnerID, "owner")
 
-	// Non-integer collected price -> "collected price must be an integer".
+	// Extraction validates answers before they reach storage. If a malformed
+	// value still arrives, it remains an unverified private claim and cannot
+	// alter the public listing or abort the reply.
 	c1 := covConversation(t, db, 35, "sp-badprice", 100, true)
 	c1.ConsentGranted = true
 	c1.State = domain.ConvStateActive
 	c1.CollectedData = map[string]any{"price_amount": "not-a-number"}
-	if err := repo.SaveProgress(ctx, c1, ""); err == nil || !strings.Contains(err.Error(), "collected price must be an integer") {
-		t.Fatalf("expected integer error, got %v", err)
+	claimCtx := postgres.WithInboundAccount(ctx, 7001, c1.SellerID, 9003, "private answer")
+	claimCtx = postgres.WithClaimFields(claimCtx, []string{"price_amount"})
+	if err := repo.SaveProgress(claimCtx, c1, ""); err != nil {
+		t.Fatalf("malformed claim aborted reply: %v", err)
+	}
+	var price int64
+	if err := db.Pool.QueryRow(ctx, `SELECT price_amount FROM offers WHERE id=$1`, *c1.OfferID).Scan(&price); err != nil {
+		t.Fatal(err)
+	}
+	if price != 100 {
+		t.Fatalf("malformed claim mutated listing price to %d", price)
+	}
+	var review string
+	if err := db.Pool.QueryRow(ctx, `SELECT review_status FROM conversation_claims WHERE conversation_id=$1 AND field='price_amount'`, c1.ID).Scan(&review); err != nil {
+		t.Fatal(err)
+	}
+	if review != "unverified" {
+		t.Fatalf("malformed claim review status = %s, want unverified", review)
 	}
 
-	// Non-integral json.Number -> Int64 parse error.
-	c2 := covConversation(t, db, 36, "sp-floatprice", 100, true)
-	c2.ConsentGranted = true
-	c2.State = domain.ConvStateActive
-	c2.CollectedData = map[string]any{"price_amount": json.Number("12.5")}
-	if err := repo.SaveProgress(ctx, c2, ""); err == nil {
-		t.Fatal("expected parse error for fractional price")
-	}
-
-	// Bad warranty date -> parse error.
+	// A malformed date is likewise a claim, not a repository error.
 	c3 := covConversation(t, db, 37, "sp-baddate", 100, true)
 	c3.ConsentGranted = true
 	c3.State = domain.ConvStateActive
 	c3.CollectedData = map[string]any{"warranty_until": "not-a-date"}
-	if err := repo.SaveProgress(ctx, c3, ""); err == nil {
-		t.Fatal("expected date parse error")
+	claimCtx = postgres.WithInboundAccount(ctx, 7001, c3.SellerID, 9004, "private answer")
+	claimCtx = postgres.WithClaimFields(claimCtx, []string{"warranty_until"})
+	if err := repo.SaveProgress(claimCtx, c3, ""); err != nil {
+		t.Fatalf("malformed date claim aborted reply: %v", err)
 	}
 }
 
-func TestCovConversationSaveProgressMissingOffer(t *testing.T) {
+func TestCovConversationSaveProgressDoesNotReadOfferForClaims(t *testing.T) {
 	db := covDB(t, true)
 	ctx := context.Background()
 	repo := postgres.NewConversationRepo(db)
-	covUser(t, db, covOwnerID, "owner")
-
-	// Consent + offer reference that does not exist: the FOR UPDATE price read
-	// must fail. The FK forbids such a reference, so the constraint is relaxed
-	// in this disposable schema to simulate a concurrently-deleted offer.
-	if _, err := db.Pool.Exec(ctx, "ALTER TABLE conversations DROP CONSTRAINT conversations_offer_id_fkey"); err != nil {
-		t.Fatal(err)
-	}
-	missingOffer := uuid.New()
-	c := &domain.Conversation{ID: uuid.New(), SellerID: 40, OfferID: &missingOffer}
-	if err := repo.Create(ctx, c); err != nil {
+	c := covConversation(t, db, 40, "sp-claim-state", 100, true)
+	// A concurrent listing change does not revoke the source's contact grant.
+	// The claim write needs exact provenance and retention, not current listing
+	// eligibility, which is re-checked before any dispatch or guarded intake.
+	if _, err := db.Pool.Exec(ctx, "UPDATE offers SET listing_status='sold',price_amount=999 WHERE id=$1", *c.OfferID); err != nil {
 		t.Fatal(err)
 	}
 	c.ConsentGranted = true
 	c.State = domain.ConvStateActive
 	c.CollectedData = map[string]any{"price_amount": int64(100)}
-	if err := repo.SaveProgress(ctx, c, ""); err == nil {
-		t.Fatal("expected error for missing offer price read")
+	claimCtx := postgres.WithInboundAccount(ctx, 7001, c.SellerID, 9005, "private answer")
+	claimCtx = postgres.WithClaimFields(claimCtx, []string{"price_amount"})
+	if err := repo.SaveProgress(claimCtx, c, ""); err != nil {
+		t.Fatalf("claim write depended on listing state: %v", err)
+	}
+	var claims int
+	if err := db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM conversation_claims WHERE conversation_id=$1`, c.ID).Scan(&claims); err != nil {
+		t.Fatal(err)
+	}
+	if claims != 1 {
+		t.Fatalf("claims = %d, want 1", claims)
+	}
+	var price int64
+	if err := db.Pool.QueryRow(ctx, `SELECT price_amount FROM offers WHERE id=$1`, *c.OfferID).Scan(&price); err != nil {
+		t.Fatal(err)
+	}
+	if price != 999 {
+		t.Fatalf("claim overwrote shared listing price: %d", price)
 	}
 }
 

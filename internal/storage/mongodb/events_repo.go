@@ -13,11 +13,13 @@ import (
 )
 
 type ConversationEventsRepo struct {
+	db   *DB
 	coll *mongo.Collection
 }
 
 func NewConversationEventsRepo(db *DB) *ConversationEventsRepo {
 	return &ConversationEventsRepo{
+		db:   db,
 		coll: db.Database.Collection("conversation_events"),
 	}
 }
@@ -28,6 +30,9 @@ func (r *ConversationEventsRepo) SaveEvent(ctx context.Context, event *domain.Co
 	}
 	if event.Timestamp.IsZero() {
 		event.Timestamp = time.Now().UTC()
+	}
+	if event.ExpiresAt == nil {
+		event.ExpiresAt = r.db.expiryFrom(event.Timestamp)
 	}
 	_, err := r.coll.InsertOne(ctx, event)
 	if err != nil {

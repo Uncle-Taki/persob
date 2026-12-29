@@ -14,12 +14,14 @@ var validTransitions = map[domain.ConversationState][]domain.ConversationState{
 		domain.ConvStateDeclined,
 		domain.ConvStateOptedOut,
 		domain.ConvStatePaused,
+		domain.ConvStateCancelled,
 	},
 	domain.ConvStateAwaitingApproval: {
 		domain.ConvStateActive,
 		domain.ConvStateAwaitingConsent,
 		domain.ConvStateDeclined,
 		domain.ConvStatePaused,
+		domain.ConvStateCancelled,
 	},
 	domain.ConvStateAwaitingConsent: {
 		domain.ConvStateActive,
@@ -27,6 +29,7 @@ var validTransitions = map[domain.ConversationState][]domain.ConversationState{
 		domain.ConvStateDeclined,
 		domain.ConvStateOptedOut,
 		domain.ConvStatePaused,
+		domain.ConvStateCancelled,
 	},
 	domain.ConvStateActive: {
 		domain.ConvStateWaitingForReply,
@@ -34,6 +37,7 @@ var validTransitions = map[domain.ConversationState][]domain.ConversationState{
 		domain.ConvStatePaused,
 		domain.ConvStateOptedOut,
 		domain.ConvStateDeclined,
+		domain.ConvStateCancelled,
 	},
 	domain.ConvStateWaitingForReply: {
 		domain.ConvStateActive,
@@ -41,6 +45,7 @@ var validTransitions = map[domain.ConversationState][]domain.ConversationState{
 		domain.ConvStateDeclined,
 		domain.ConvStateOptedOut,
 		domain.ConvStatePaused,
+		domain.ConvStateCancelled,
 	},
 	domain.ConvStatePaused: {
 		domain.ConvStateActive,
@@ -49,10 +54,12 @@ var validTransitions = map[domain.ConversationState][]domain.ConversationState{
 		domain.ConvStateAwaitingConsent,
 		domain.ConvStateCompleted,
 		domain.ConvStateDeclined,
+		domain.ConvStateCancelled,
 	},
 	domain.ConvStateCompleted: {},
 	domain.ConvStateDeclined:  {},
 	domain.ConvStateOptedOut:  {},
+	domain.ConvStateCancelled: {},
 }
 
 // CanTransition validates if the transition from current to target is permitted

@@ -116,7 +116,7 @@ func (r *AnalyticsRepo) GetConditionComparison(ctx context.Context, productID *u
 		       MAX(CASE WHEN price_currency='IRR_RIAL' THEN price_amount/10 ELSE price_amount END) AS max_price,
 		       COUNT(*)::int AS count
 		FROM offers
-		WHERE listing_status = 'active' AND (expiration_date IS NULL OR expiration_date>NOW()) AND (listing_expires_at IS NULL OR listing_expires_at>NOW()) AND price_amount > 0 AND ($1::uuid IS NULL OR product_id = $1)
+		WHERE listing_status = 'active' AND (expiration_date IS NULL OR expiration_date>NOW()) AND (listing_expires_at IS NULL OR listing_expires_at>NOW()) AND price_amount > 0 AND price_basis IN ('unit','pack','box','carton','total') AND ($1::uuid IS NULL OR product_id = $1)
 		GROUP BY condition
 		ORDER BY avg_price ASC
 	`
@@ -145,7 +145,7 @@ func (r *AnalyticsRepo) GetCityComparison(ctx context.Context, productID *uuid.U
 		       MAX(CASE WHEN price_currency='IRR_RIAL' THEN price_amount/10 ELSE price_amount END) AS max_price,
 		       COUNT(*)::int AS count
 		FROM offers
-		WHERE listing_status = 'active' AND (expiration_date IS NULL OR expiration_date>NOW()) AND (listing_expires_at IS NULL OR listing_expires_at>NOW()) AND price_amount > 0 AND ($1::uuid IS NULL OR product_id = $1)
+		WHERE listing_status = 'active' AND (expiration_date IS NULL OR expiration_date>NOW()) AND (listing_expires_at IS NULL OR listing_expires_at>NOW()) AND price_amount > 0 AND price_basis IN ('unit','pack','box','carton','total') AND ($1::uuid IS NULL OR product_id = $1)
 		GROUP BY COALESCE(NULLIF(seller_city, ''), 'نامشخص')
 		ORDER BY count DESC, avg_price ASC
 	`
@@ -174,7 +174,7 @@ func (r *AnalyticsRepo) GetBrandComparison(ctx context.Context) ([]domain.BrandC
 		       MAX(CASE WHEN price_currency='IRR_RIAL' THEN price_amount/10 ELSE price_amount END) AS max_price,
 		       COUNT(*)::int AS count
 		FROM offers
-		WHERE listing_status = 'active' AND (expiration_date IS NULL OR expiration_date>NOW()) AND (listing_expires_at IS NULL OR listing_expires_at>NOW()) AND price_amount > 0
+		WHERE listing_status = 'active' AND (expiration_date IS NULL OR expiration_date>NOW()) AND (listing_expires_at IS NULL OR listing_expires_at>NOW()) AND price_amount > 0 AND price_basis IN ('unit','pack','box','carton','total')
 		GROUP BY COALESCE(NULLIF(brand, ''), 'نامشخص')
 		ORDER BY count DESC, avg_price ASC
 	`

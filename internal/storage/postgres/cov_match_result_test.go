@@ -86,9 +86,17 @@ func TestCovMatchResultListByUserIDPaginationAndOrder(t *testing.T) {
 	repo := postgres.NewMatchResultRepo(db)
 	covUser(t, db, covBuyerID, "buyer1")
 	covUser(t, db, covOwnerID, "buyer2")
+	// Live visibility requires an active buyer account, not just a role.
+	if _, err := db.Pool.Exec(ctx, `UPDATE users SET active=true WHERE id=$1`, covBuyerID); err != nil {
+		t.Fatal(err)
+	}
 	covProduct(t, db, covProductA, "P", "Apple", "M", "C")
 	covOfferForCreate(t, db, covOfferID1, covProductA, "mru-1", 100)
 	covOfferForCreate(t, db, covOfferID2, covProductA, "mru-2", 200)
+	interest := &domain.Interest{UserID: covBuyerID, ProductID: covProductA, BuyEnabled: true}
+	if err := postgres.NewInterestRepo(db).Create(ctx, interest); err != nil {
+		t.Fatal(err)
+	}
 	source := covTelegramSource(t, db, uuid.New(), covOwnerID, -100515, "match pagination fixture")
 	if _, err := db.Pool.Exec(ctx, `INSERT INTO source_assignments(source_id,buyer_id) VALUES($1,$2)`, source.ID, covBuyerID); err != nil {
 		t.Fatal(err)
@@ -99,7 +107,7 @@ func TestCovMatchResultListByUserIDPaginationAndOrder(t *testing.T) {
 
 	mk := func(offerID uuid.UUID, score float64) {
 		if err := repo.Create(ctx, &domain.OfferMatchResult{
-			OfferID: offerID, UserID: covBuyerID, ProductID: covProductA,
+			OfferID: offerID, InterestID: &interest.ID, UserID: covBuyerID, ProductID: covProductA,
 			MatchScore: score, MatchedAttributes: map[string]interface{}{"s": score},
 		}); err != nil {
 			t.Fatalf("create row: %v", err)
@@ -144,6 +152,34 @@ func TestCovMatchResultListByUserIDPaginationAndOrder(t *testing.T) {
 	none, err := repo.ListByUserID(ctx, covOwnerID, 0, 0)
 	if err != nil || len(none) != 0 {
 		t.Fatalf("expected none for buyer2: %v / %v", none, err)
+	}
+}
+
+// Legacy match rows created before interest binding are not attributed to a
+// buyer requirement. Listing fails closed instead of exposing a stale match.
+func TestCovMatchResultListByUserIDExcludesLegacyRowsWithoutInterest(t *testing.T) {
+	db := covDB(t, true)
+	ctx := context.Background()
+	covUser(t, db, covBuyerID, "buyer1")
+	covProduct(t, db, covProductA, "P", "Apple", "M", "C")
+	covOfferForCreate(t, db, covOfferID1, covProductA, "legacy-1", 100)
+	source := covTelegramSource(t, db, uuid.New(), covBuyerID, -100516, "legacy match fixture")
+	if _, err := db.Pool.Exec(ctx, `INSERT INTO source_assignments(source_id,buyer_id) VALUES($1,$2)`, source.ID, covBuyerID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Pool.Exec(ctx, `UPDATE offers SET source_id=$1 WHERE id=$2`, source.ID, covOfferID1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Pool.Exec(ctx, `INSERT INTO offer_match_results(offer_id,interest_id,user_id,product_id,match_score)
+		VALUES($1,NULL,$2,$3,0.99)`, covOfferID1, covBuyerID, covProductA); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := postgres.NewMatchResultRepo(db).ListByUserID(ctx, covBuyerID, 0, 0)
+	if err != nil {
+		t.Fatalf("list legacy rows: %v", err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("legacy rows without a current interest must be excluded, got %+v", rows)
 	}
 }
 

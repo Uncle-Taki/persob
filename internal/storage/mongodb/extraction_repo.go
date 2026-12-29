@@ -13,11 +13,13 @@ import (
 )
 
 type ExtractionRepo struct {
+	db   *DB
 	coll *mongo.Collection
 }
 
 func NewExtractionRepo(db *DB) *ExtractionRepo {
 	return &ExtractionRepo{
+		db:   db,
 		coll: db.Database.Collection("extracted_messages"),
 	}
 }
@@ -25,6 +27,9 @@ func NewExtractionRepo(db *DB) *ExtractionRepo {
 func (r *ExtractionRepo) SaveExtraction(ctx context.Context, ext *domain.ExtractedMessage) error {
 	if ext.CreatedAt.IsZero() {
 		ext.CreatedAt = time.Now()
+	}
+	if ext.ExpiresAt == nil {
+		ext.ExpiresAt = r.db.expiryFrom(ext.CreatedAt)
 	}
 	filter := bson.M{"message_id": ext.MessageID}
 	raw, err := bson.Marshal(ext)

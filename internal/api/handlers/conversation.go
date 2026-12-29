@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"encoding/json"
 	"net/http"
 	"strconv"
 
@@ -109,24 +110,80 @@ func (h *ConversationHandler) GetByID(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *ConversationHandler) Approve(w http.ResponseWriter, r *http.Request) {
-	if !isWorkspaceAdmin(r) {
-		httputil.RespondError(w, http.StatusForbidden, "Administrator approval required")
-		return
-	}
 	idStr := chi.URLParam(r, "id")
 	id, err := uuid.Parse(idStr)
 	if err != nil {
 		httputil.RespondError(w, http.StatusBadRequest, "Invalid conversation ID")
 		return
 	}
+	if !h.authorized(w, r, id) {
+		return
+	}
 
+	var req struct {
+		Message  string `json:"message"`
+		Text     string `json:"text"`
+		Greeting string `json:"greeting"`
+	}
+	if r.Body != nil {
+		if decodeErr := json.NewDecoder(r.Body).Decode(&req); decodeErr != nil && decodeErr.Error() != "EOF" {
+			httputil.RespondError(w, http.StatusBadRequest, "Invalid approval message")
+			return
+		}
+	}
+	message := req.Message
+	if message == "" {
+		message = req.Text
+	}
+	if message == "" {
+		message = req.Greeting
+	}
 	userID := httputil.GetUserIDFromContext(r.Context())
-	if err := h.convManager.ApproveAsAdmin(r.Context(), id, userID); err != nil {
+	if isWorkspaceAdmin(r) {
+		err = h.convManager.ApproveAsAdminWithMessage(r.Context(), id, userID, message)
+	} else {
+		// The owning buyer approves their own exact contact message; the
+		// repository still requires an active grant and current terms under lock.
+		err = h.convManager.ApproveWithMessage(r.Context(), id, userID, message)
+	}
+	if err != nil {
 		httputil.RespondError(w, http.StatusBadRequest, "Failed to approve conversation")
 		return
 	}
 
 	httputil.RespondJSON(w, http.StatusOK, map[string]string{"message": "Conversation approved successfully"})
+}
+
+// ResolveDelivery is the operator route for an uncertain transport outcome. It
+// is deliberately administrator-only and requires evidence for the audit trail.
+func (h *ConversationHandler) ResolveDelivery(w http.ResponseWriter, r *http.Request) {
+	if !isWorkspaceAdmin(r) {
+		httputil.RespondError(w, http.StatusForbidden, "Operator authorization required")
+		return
+	}
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.RespondError(w, http.StatusBadRequest, "Invalid conversation ID")
+		return
+	}
+	var req struct {
+		OutboundID  uuid.UUID `json:"outbound_id"`
+		Disposition string    `json:"disposition"`
+		Evidence    string    `json:"evidence"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.OutboundID == uuid.Nil || req.Evidence == "" {
+		httputil.RespondError(w, http.StatusBadRequest, "An outbound message, disposition and evidence are required")
+		return
+	}
+	status, idempotent, err := h.convRepo.ResolveDeliveryDisposition(r.Context(),
+		httputil.GetUserIDFromContext(r.Context()), id, req.OutboundID, req.Disposition, req.Evidence)
+	if err != nil {
+		httputil.RespondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	httputil.RespondJSON(w, http.StatusOK, map[string]any{
+		"outbound_id": req.OutboundID, "status": status, "idempotent": idempotent,
+	})
 }
 
 func (h *ConversationHandler) Pause(w http.ResponseWriter, r *http.Request) {

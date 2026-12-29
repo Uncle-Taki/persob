@@ -64,4 +64,4 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - run: go test -tags=audit -count=1 -race -v ./internal/audit ./internal/telegram
+      - run: go test -tags=audit -count=1 -race -v ./internal/audit ./internal/telegram ./internal/api ./internal/storage/mongodb

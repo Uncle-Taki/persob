@@ -56,6 +56,17 @@ func RespondError(w http.ResponseWriter, statusCode int, message string) {
 	})
 }
 
+// RespondErrorData adds structured clarification details to a failed response.
+func RespondErrorData(w http.ResponseWriter, statusCode int, message string, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(statusCode)
+	_ = json.NewEncoder(w).Encode(APIResponse{
+		Success: false,
+		Error:   message,
+		Data:    data,
+	})
+}
+
 func GetUserIDFromContext(ctx context.Context) uuid.UUID {
 	if val, ok := ctx.Value(UserContextKey).(uuid.UUID); ok {
 		return val

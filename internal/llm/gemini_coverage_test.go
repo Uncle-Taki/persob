@@ -202,8 +202,13 @@ func TestGeminiExtractMarketplaceInfo(t *testing.T) {
 		p, _ := newCoveredGemini(t, srv, 3)
 
 		_, err := p.ExtractMarketplaceInfo(context.Background(), "فروش آیفون")
-		if err == nil || !strings.Contains(err.Error(), "gemini error (400): blocked content") {
-			t.Fatalf("err = %v, want embedded gemini error", err)
+		if err == nil || !strings.Contains(err.Error(), "gemini provider error (400)") {
+			t.Fatalf("err = %v, want redacted provider error", err)
+		}
+		// Provider-supplied text may echo private listing content and must not
+		// cross the process boundary in an error string.
+		if strings.Contains(err.Error(), "blocked content") {
+			t.Fatalf("provider detail leaked into error: %v", err)
 		}
 	})
 

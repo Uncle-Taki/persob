@@ -50,8 +50,13 @@ type Config struct {
 	PostgresSSLMode  string
 
 	// MongoDB
-	MongoURI string
-	MongoDB  string
+	MongoURI     string
+	MongoPrepURI string
+	MongoDB      string
+
+	// Independent scheduled maintenance
+	MaintenanceInterval    time.Duration
+	MaintenanceTaskTimeout time.Duration
 
 	// Redis
 	RedisAddr          string
@@ -65,6 +70,7 @@ type Config struct {
 	TelegramAppID             int
 	TelegramAppHash           string
 	TelegramPhoneNumber       string
+	TelegramAccountID         int64
 	TelegramSessionDir        string
 	TelegramSessionStorageKey string
 	TelegramMockMode          bool
@@ -116,8 +122,12 @@ func Load() (*Config, error) {
 		PostgresDB:       getEnv("POSTGRES_DB", "perso_db"),
 		PostgresSSLMode:  getEnv("POSTGRES_SSLMODE", "disable"),
 
-		MongoURI: getEnv("MONGODB_URI", "mongodb://perso_user:perso_mongo_pass@localhost:27017/perso_raw?authSource=admin"),
-		MongoDB:  getEnv("MONGODB_DATABASE", "perso_raw"),
+		MongoURI:     getEnv("MONGODB_URI", "mongodb://perso_user:perso_mongo_pass@localhost:27017/perso_raw?authSource=admin"),
+		MongoPrepURI: getEnv("MONGODB_PREP_URI", ""),
+		MongoDB:      getEnv("MONGODB_DATABASE", "perso_raw"),
+
+		MaintenanceInterval:    time.Duration(getEnvAsInt("MAINTENANCE_INTERVAL_SECONDS", 3600)) * time.Second,
+		MaintenanceTaskTimeout: time.Duration(getEnvAsInt("MAINTENANCE_TASK_TIMEOUT_SECONDS", 300)) * time.Second,
 
 		RedisAddr:          getEnv("REDIS_ADDR", "localhost:6379"),
 		RedisPassword:      getEnv("REDIS_PASSWORD", ""),
@@ -129,6 +139,7 @@ func Load() (*Config, error) {
 		TelegramAppID:             getEnvAsInt("TELEGRAM_APP_ID", 0),
 		TelegramAppHash:           getEnv("TELEGRAM_APP_HASH", ""),
 		TelegramPhoneNumber:       getEnv("TELEGRAM_PHONE_NUMBER", ""),
+		TelegramAccountID:         getEnvAsInt64("TELEGRAM_ACCOUNT_ID", 0),
 		TelegramSessionDir:        getEnv("TELEGRAM_SESSION_DIR", "./sessions"),
 		TelegramSessionStorageKey: getEnv("TELEGRAM_SESSION_STORAGE_KEY", "perso-mtproto-session-encryption-key-32b!"),
 		TelegramMockMode:          getEnvAsBool("TELEGRAM_MOCK_MODE", false),
@@ -244,7 +255,7 @@ func Load() (*Config, error) {
 	for _, field := range strings.Split(getEnv("CONVERSATION_FIELDS", "price,condition,branded,manufacturer,warranty_until,seller_city,seller_tehran_area"), ",") {
 		value := domain.MissingField(strings.TrimSpace(field))
 		switch value {
-		case domain.FieldPrice, domain.FieldCondition, domain.FieldBranded, domain.FieldManufacturer, domain.FieldWarranty, domain.FieldExpiration, domain.FieldCity, domain.FieldTehranArea:
+		case domain.FieldPrice, domain.FieldCondition, domain.FieldBranded, domain.FieldManufacturer, domain.FieldWarranty, domain.FieldExpiration, domain.FieldCity, domain.FieldTehranArea, domain.FieldAvailability:
 			cfg.ConversationFields = append(cfg.ConversationFields, value)
 		default:
 			return nil, fmt.Errorf("unsupported CONVERSATION_FIELDS entry")
@@ -265,7 +276,24 @@ func Load() (*Config, error) {
 	if cfg.TelegramBackfillLimit < 0 || cfg.TelegramBackfillLimit > 1000 {
 		return nil, fmt.Errorf("TELEGRAM_BACKFILL_LIMIT must be between 0 and 1000")
 	}
+	if cfg.MaintenanceInterval <= 0 {
+		return nil, fmt.Errorf("MAINTENANCE_INTERVAL_SECONDS must be positive")
+	}
+	if cfg.MaintenanceTaskTimeout <= 0 {
+		return nil, fmt.Errorf("MAINTENANCE_TASK_TIMEOUT_SECONDS must be positive")
+	}
 	return cfg, nil
+}
+
+// MongoMaintenanceURI selects the privileged preparation credential for
+// explicit preparation, scheduled maintenance, and reviewed retention
+// commands. It falls back to the runtime URI only for single-credential local
+// test fixtures; production deployment supplies a distinct MONGODB_PREP_URI.
+func (c *Config) MongoMaintenanceURI() string {
+	if c.MongoPrepURI != "" {
+		return c.MongoPrepURI
+	}
+	return c.MongoURI
 }
 
 func (c *Config) PostgresDSN() string {
@@ -286,6 +314,14 @@ func getEnv(key, defaultVal string) string {
 func getEnvAsInt(key string, defaultVal int) int {
 	valStr := getEnv(key, "")
 	if val, err := strconv.Atoi(valStr); err == nil {
+		return val
+	}
+	return defaultVal
+}
+
+func getEnvAsInt64(key string, defaultVal int64) int64 {
+	valStr := getEnv(key, "")
+	if val, err := strconv.ParseInt(valStr, 10, 64); err == nil {
 		return val
 	}
 	return defaultVal

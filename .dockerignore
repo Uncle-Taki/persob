@@ -8,7 +8,10 @@ sessions
 session.json
 telegram_session.dat
 bin
+/perso
+artifacts
 dist
 coverage
 *.log
+*.test
 node_modules

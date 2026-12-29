@@ -150,25 +150,11 @@ func (r *Resolver) inspectResolvedPeer(ctx context.Context, resolved *tg.Contact
 			accountHasAccess = true
 		}
 
-		var linkedDiscussionPeerID *int64
-		hasDiscussion := false
-
-		if c.HasLink {
-			// Query full channel for linked discussion ID
-			full, err := r.client.API().ChannelsGetFullChannel(ctx, &tg.InputChannel{
-				ChannelID:  c.ID,
-				AccessHash: c.AccessHash,
-			})
-			if err == nil {
-				if fullChannel, ok := full.FullChat.(*tg.ChannelFull); ok {
-					if linkedID, ok := fullChannel.GetLinkedChatID(); ok && linkedID != 0 {
-						normalizedLinkedID := -1000000000000 - linkedID
-						linkedDiscussionPeerID = &normalizedLinkedID
-						hasDiscussion = true
-					}
-				}
-			}
+		linkedDiscussionPeerID, linkedDiscussionAccessHash, err := r.linkedDiscussion(ctx, c)
+		if err != nil {
+			return nil, err
 		}
+		hasDiscussion := linkedDiscussionPeerID != nil
 
 		caps := domain.SourceCapabilities{
 			CanReadHistory:          accountHasAccess,
@@ -181,19 +167,20 @@ func (r *Resolver) inspectResolvedPeer(ctx context.Context, resolved *tg.Contact
 		typeMismatch := expectedType != "" && expectedType != detectedType
 
 		return &domain.ResolveSourceResponse{
-			Address:                rawAddress,
-			PeerID:                 peerID,
-			AccessHash:             c.AccessHash,
-			Username:               c.Username,
-			Title:                  c.Title,
-			DetectedType:           detectedType,
-			AccessType:             accessType,
-			ExpectedType:           expectedType,
-			TypeMismatch:           typeMismatch,
-			LinkedDiscussionPeerID: linkedDiscussionPeerID,
-			Capabilities:           caps,
-			AccountHasAccess:       accountHasAccess,
-			CanIngest:              accountHasAccess,
+			Address:                    rawAddress,
+			PeerID:                     peerID,
+			AccessHash:                 c.AccessHash,
+			Username:                   c.Username,
+			Title:                      c.Title,
+			DetectedType:               detectedType,
+			AccessType:                 accessType,
+			ExpectedType:               expectedType,
+			TypeMismatch:               typeMismatch,
+			LinkedDiscussionPeerID:     linkedDiscussionPeerID,
+			LinkedDiscussionAccessHash: linkedDiscussionAccessHash,
+			Capabilities:               caps,
+			AccountHasAccess:           accountHasAccess,
+			CanIngest:                  accountHasAccess,
 		}, nil
 
 	case *tg.Chat:
@@ -229,6 +216,43 @@ func (r *Resolver) inspectResolvedPeer(ctx context.Context, resolved *tg.Contact
 	}
 }
 
+// A linked discussion is a separate channel with a separate access hash. It is
+// only traversable when the full-channel response carries both, so resolution
+// fails closed instead of persisting a source whose replies cannot be read.
+func (r *Resolver) linkedDiscussion(ctx context.Context, c *tg.Channel) (*int64, int64, error) {
+	if !c.HasLink {
+		return nil, 0, nil
+	}
+	full, err := r.client.API().ChannelsGetFullChannel(ctx, &tg.InputChannel{ChannelID: c.ID, AccessHash: c.AccessHash})
+	if err != nil {
+		return nil, 0, fmt.Errorf("resolve linked discussion: %w", err)
+	}
+	return linkedDiscussionFromFull(full)
+}
+
+func linkedDiscussionFromFull(full *tg.MessagesChatFull) (*int64, int64, error) {
+	fullChannel, ok := full.FullChat.(*tg.ChannelFull)
+	if !ok {
+		return nil, 0, fmt.Errorf("resolve linked discussion: unexpected full chat %T", full.FullChat)
+	}
+	linkedID, ok := fullChannel.GetLinkedChatID()
+	if !ok || linkedID == 0 {
+		return nil, 0, nil
+	}
+	var accessHash int64
+	for _, chat := range full.Chats {
+		if linked, ok := chat.(*tg.Channel); ok && linked.ID == linkedID {
+			accessHash = linked.AccessHash
+			break
+		}
+	}
+	if accessHash == 0 {
+		return nil, 0, fmt.Errorf("resolve linked discussion: access hash unavailable")
+	}
+	normalized := -1000000000000 - linkedID
+	return &normalized, accessHash, nil
+}
+
 func (r *Resolver) inspectChatInvite(ctx context.Context, inviteClass tg.ChatInviteClass, rawAddress string, expectedType domain.TelegramSourceType) (*domain.ResolveSourceResponse, error) {
 	switch inv := inviteClass.(type) {
 	case *tg.ChatInviteAlready:
@@ -244,27 +268,33 @@ func (r *Resolver) inspectChatInvite(ctx context.Context, inviteClass tg.ChatInv
 				detectedType = domain.TelegramSourceTypeSupergroup
 			}
 
+			linkedDiscussionPeerID, linkedDiscussionAccessHash, err := r.linkedDiscussion(ctx, c)
+			if err != nil {
+				return nil, err
+			}
 			peerID := -1000000000000 - c.ID
 			caps := domain.SourceCapabilities{
 				CanReadHistory:          true,
 				HasTopics:               detectedType == domain.TelegramSourceTypeForum,
-				HasDiscussion:           c.HasLink,
+				HasDiscussion:           linkedDiscussionPeerID != nil,
 				SenderMetadataAvailable: detectedType != domain.TelegramSourceTypeBroadcastChannel,
 			}
 
 			return &domain.ResolveSourceResponse{
-				Address:          rawAddress,
-				PeerID:           peerID,
-				AccessHash:       c.AccessHash,
-				Username:         c.Username,
-				Title:            c.Title,
-				DetectedType:     detectedType,
-				AccessType:       domain.AccessTypePrivate,
-				ExpectedType:     expectedType,
-				TypeMismatch:     expectedType != "" && expectedType != detectedType,
-				Capabilities:     caps,
-				AccountHasAccess: true,
-				CanIngest:        true,
+				Address:                    rawAddress,
+				PeerID:                     peerID,
+				AccessHash:                 c.AccessHash,
+				Username:                   c.Username,
+				Title:                      c.Title,
+				DetectedType:               detectedType,
+				AccessType:                 domain.AccessTypePrivate,
+				ExpectedType:               expectedType,
+				TypeMismatch:               expectedType != "" && expectedType != detectedType,
+				LinkedDiscussionPeerID:     linkedDiscussionPeerID,
+				LinkedDiscussionAccessHash: linkedDiscussionAccessHash,
+				Capabilities:               caps,
+				AccountHasAccess:           true,
+				CanIngest:                  true,
 			}, nil
 
 		case *tg.Chat:
@@ -331,6 +361,7 @@ func (r *Resolver) resolveMockSource(rawAddress, normAddr string, addrType Addre
 	var peerID int64 = -1001234567890
 	var title = "کانال بازار و نیازمندی‌ها"
 	var linkedDiscussion *int64
+	var linkedDiscussionAccessHash int64
 	var hasDiscussion = false
 
 	if addrType == AddressTypePeerID {
@@ -366,6 +397,7 @@ func (r *Resolver) resolveMockSource(rawAddress, normAddr string, addrType Addre
 		title = "کانال رسمی بازار سلامت و ملزومات درمانی"
 		linkedID := int64(-1001234567899)
 		linkedDiscussion = &linkedID
+		linkedDiscussionAccessHash = 987654321012345678
 		hasDiscussion = true
 	}
 
@@ -379,18 +411,19 @@ func (r *Resolver) resolveMockSource(rawAddress, normAddr string, addrType Addre
 	typeMismatch := expectedType != "" && expectedType != detectedType
 
 	return &domain.ResolveSourceResponse{
-		Address:                rawAddress,
-		PeerID:                 peerID,
-		AccessHash:             1234567890123456789,
-		Username:               normAddr,
-		Title:                  title,
-		DetectedType:           detectedType,
-		AccessType:             accessType,
-		ExpectedType:           expectedType,
-		TypeMismatch:           typeMismatch,
-		LinkedDiscussionPeerID: linkedDiscussion,
-		Capabilities:           caps,
-		AccountHasAccess:       true,
-		CanIngest:              true,
+		Address:                    rawAddress,
+		PeerID:                     peerID,
+		AccessHash:                 1234567890123456789,
+		Username:                   normAddr,
+		Title:                      title,
+		DetectedType:               detectedType,
+		AccessType:                 accessType,
+		ExpectedType:               expectedType,
+		TypeMismatch:               typeMismatch,
+		LinkedDiscussionPeerID:     linkedDiscussion,
+		LinkedDiscussionAccessHash: linkedDiscussionAccessHash,
+		Capabilities:               caps,
+		AccountHasAccess:           true,
+		CanIngest:                  true,
 	}, nil
 }

@@ -35,6 +35,32 @@ func TestGeminiCredentialsAndRetryCancellation(t *testing.T) {
 	}
 }
 
+func TestProviderErrorsDoNotEchoSensitiveBodies(t *testing.T) {
+	const marker = "SENSITIVE_SELLER_TEXT"
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"http error body", http.StatusBadRequest, `{"error":{"code":400,"message":"` + marker + `"}}`},
+		{"provider error object", http.StatusOK, `{"error":{"code":403,"message":"` + marker + `","status":"PERMISSION_DENIED"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := NewGeminiProvider("synthetic-audit-key", "fixture", 1, 1)
+			p.httpClient = &http.Client{Transport: auditTransport(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.body)), Header: make(http.Header)}, nil
+			})}
+			_, err := p.ExtractMarketplaceInfo(context.Background(), "seller listing "+marker)
+			if err == nil {
+				t.Fatal("provider error was swallowed")
+			}
+			if strings.Contains(err.Error(), marker) {
+				t.Fatalf("provider error leaked response body: %v", err)
+			}
+		})
+	}
+}
+
 func TestRefusalOverridesAffirmativeConsent(t *testing.T) {
 	for _, provider := range []Provider{NewMockProvider(), NewGeminiProvider("", "fixture", 1, 1)} {
 		for _, text := range []string{"نه", "بله ولی تمایلی ندارم", "موافق نیستم", "unknown"} {

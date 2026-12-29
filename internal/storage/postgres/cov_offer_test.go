@@ -24,6 +24,7 @@ func covOfferForCreate(t *testing.T, db *postgres.DB, id, productID uuid.UUID, s
 		Model:             "iPhone 15",
 		PriceAmount:       &amount,
 		PriceCurrency:     domain.CurrencyToman,
+		PriceBasis:        "unit",
 		SourceRevisionAt:  covNow,
 		SourcePublishedAt: &covNow,
 	}
@@ -50,11 +51,11 @@ func TestCovOfferCreateDefaultsAndObservation(t *testing.T) {
 	if o.ID == uuid.Nil || !o.Applied {
 		t.Fatalf("expected applied offer with generated id: %+v", o)
 	}
-	if o.PriceCurrency != domain.CurrencyToman || o.ListingStatus != domain.ListingStatusActive || o.Condition != domain.ConditionUnknown {
-		t.Fatalf("defaults not applied: %+v", o)
+	if o.PriceCurrency != domain.CurrencyUnknown || o.ListingStatus != domain.ListingStatusActive || o.Condition != domain.ConditionUnknown {
+		t.Fatalf("defaults not applied (blank currency must stay unknown, not default to Toman): %+v", o)
 	}
-	if o.Quantity != 1 {
-		t.Fatalf("quantity default = %d, want 1", o.Quantity)
+	if o.Quantity != 0 {
+		t.Fatalf("quantity default = %d, want unknown (0)", o.Quantity)
 	}
 	if o.SourceItemKey != covProductA.String() {
 		t.Fatalf("item key = %q, want product id", o.SourceItemKey)
@@ -79,7 +80,7 @@ func TestCovOfferCreateDefaultsAndObservation(t *testing.T) {
 	}
 
 	// Identical replay must not duplicate history and keeps Applied=true.
-	replay := &domain.Offer{ProductID: &prod, SourceMessageID: "msg-def", SellerID: 1, Quantity: 1, PriceAmount: priceOf(100)}
+	replay := &domain.Offer{ProductID: &prod, SourceMessageID: "msg-def", SellerID: 1, PriceAmount: priceOf(100)}
 	if err := repo.Create(ctx, replay); err != nil {
 		t.Fatalf("replay: %v", err)
 	}
@@ -224,7 +225,7 @@ func TestCovOfferGetByID(t *testing.T) {
 	if got.ID != created.ID || got.SellerID != 9001 {
 		t.Fatalf("unexpected offer: %+v", got)
 	}
-	if got.SourceMessageID != "get-msg" || got.Condition != domain.ConditionUnknown || got.Quantity != 1 {
+	if got.SourceMessageID != "get-msg" || got.Condition != domain.ConditionUnknown || got.Quantity != 0 {
 		t.Fatalf("offer fields mismatch: %+v", got)
 	}
 	if got.Product == nil || got.Product.ID != covProductA {

@@ -55,6 +55,9 @@ paths:
                 max_price_amount:
                   type: integer
                   minimum: 0
+                price_basis:
+                  type: string
+                  description: Confirmed maximum price basis (unit, pack, box, carton, total); blank defaults to unit.
                 min_quantity:
                   type: integer
                   minimum: 1
@@ -399,7 +402,7 @@ paths:
       - sessionCookie: []
   /api/v1/conversations:
     get:
-      summary: List conversation outreach workflows
+      summary: List conversation outreach workflows authorized for the actor
       operationId: listConversations
       parameters:
       - name: state
@@ -416,6 +419,8 @@ paths:
           - DECLINED
           - OPTED_OUT
           - PAUSED
+          - CLOSED
+          - CANCELLED
       - name: limit
         in: query
         schema:
@@ -426,7 +431,28 @@ paths:
           type: integer
       responses:
         '200':
-          description: List of conversations
+          description: Owner-scoped conversation list (workspace administrators see all)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Conversation'
+                  meta:
+                    type: object
+                    properties:
+                      total: {type: integer, format: int64}
+                      limit: {type: integer}
+                      offset: {type: integer}
+        '401':
+          description: Authentication required
+      security:
+      - sessionCookie: []
   /api/v1/conversations/{id}:
     get:
       summary: Get conversation state and full message history
@@ -440,10 +466,33 @@ paths:
           format: uuid
       responses:
         '200':
-          description: Conversation state and chat history
+          description: Authorized conversation state and delivery history
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    type: object
+                    required: [conversation, messages]
+                    properties:
+                      conversation:
+                        $ref: '#/components/schemas/Conversation'
+                      messages:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/QueueMessage'
+        '401':
+          description: Authentication required
+        '404':
+          description: Conversation not found or inaccessible to the current actor
+      security:
+      - sessionCookie: []
   /api/v1/conversations/{id}/approve:
     post:
-      summary: Approve seller outreach conversation draft (human review gate)
+      summary: Approve one exact contact message and bind the conversation to current terms
       operationId: approveConversation
       parameters:
       - name: id
@@ -452,9 +501,47 @@ paths:
         schema:
           type: string
           format: uuid
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                message:
+                  type: string
+                  maxLength: 2000
+                  description: Exact contact message displayed to the approving owner or administrator. Empty defaults to the server greeting for the conversation purpose.
+                text:
+                  type: string
+                  description: Compatibility alias for message.
+                greeting:
+                  type: string
+                  description: Compatibility alias for message.
       responses:
         '200':
-          description: Conversation approved and activated
+          description: Exact approval recorded and contact message queued
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    type: object
+                    properties:
+                      message: {type: string}
+        '400':
+          description: Terms changed, approval is not ready, outreach is disabled, or exact message is invalid
+        '401':
+          description: Authentication required
+        '403':
+          description: Actor does not own this conversation
+        '404':
+          description: Conversation not found
+        '409':
+          description: Conversation is not awaiting approval or approval is halted
       security:
       - sessionCookie: []
         csrfToken: []
@@ -509,6 +596,58 @@ paths:
       security:
       - sessionCookie: []
         csrfToken: []
+  /api/v1/conversations/{id}/delivery:
+    post:
+      summary: Resolve an uncertain transport outcome with operator evidence
+      operationId: resolveConversationDelivery
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - outbound_id
+              - disposition
+              - evidence
+              properties:
+                outbound_id:
+                  type: string
+                  format: uuid
+                disposition:
+                  type: string
+                  enum: [sent, not_sent]
+                evidence:
+                  type: string
+                  minLength: 1
+      responses:
+        '200':
+          description: Delivery disposition recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  outbound_id:
+                    type: string
+                    format: uuid
+                  status:
+                    type: string
+                    enum: [sent, cancelled]
+                  idempotent:
+                    type: boolean
+        '403':
+          description: Operator authorization required
+      security:
+      - sessionCookie: []
+        csrfToken: []
   /api/v1/dashboard/summary:
     get:
       summary: Marketplace dashboard summary metrics
@@ -516,6 +655,719 @@ paths:
       responses:
         '200':
           description: Overall metrics summary
+  /api/v1/requirements:
+    get:
+      summary: List the authenticated owner's purchase requirements
+      operationId: listOwnerRequirements
+      responses:
+        '200':
+          description: Owner-scoped requirements and current versions
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/OwnerRequirement'
+      security:
+      - sessionCookie: []
+  /api/v1/requirements/preview:
+    post:
+      summary: Create or revise a Persian request preview
+      operationId: previewOwnerRequirement
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: {type: string}
+                requirement_id: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Versioned preview with candidates and clarifications
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    type: object
+                    required: [requirement, preview]
+                    properties:
+                      requirement:
+                        $ref: '#/components/schemas/OwnerRequirement'
+                      preview:
+                        $ref: '#/components/schemas/OwnerRequirementVersion'
+      security:
+      - sessionCookie: []
+        csrfToken: []
+  /api/v1/requirements/{id}:
+    get:
+      summary: Read one owner-scoped requirement and its current version
+      operationId: getOwnerRequirement
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: Requirement with immutable current version
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    $ref: '#/components/schemas/OwnerRequirement'
+        '404': {description: Requirement not found for this owner}
+      security:
+      - sessionCookie: []
+  /api/v1/requirements/{id}/confirm:
+    post:
+      summary: Confirm the exact owner request version and digest
+      operationId: confirmOwnerRequirement
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [version, digest]
+              properties:
+                version: {type: integer, minimum: 1}
+                digest: {type: string}
+      responses:
+        '200':
+          description: Confirmed requirement
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    $ref: '#/components/schemas/OwnerRequirement'
+        '409': {description: Stale version or incomplete requirement}
+      security:
+      - sessionCookie: []
+        csrfToken: []
+  /api/v1/requirements/{id}/shortlist:
+    post:
+      summary: Build a deterministic evidence-backed offer shortlist
+      operationId: buildOwnerRequirementShortlist
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: Ranked items, comparable cohorts, or abstention reason
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    $ref: '#/components/schemas/RequirementShortlist'
+      security:
+      - sessionCookie: []
+        csrfToken: []
+  /api/v1/requirements/{id}/abandon:
+    post:
+      summary: Abandon an owner requirement
+      operationId: abandonOwnerRequirement
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: Requirement abandoned
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    type: object
+                    required: [status]
+                    properties:
+                      status: {type: string, enum: [abandoned]}
+      security:
+      - sessionCookie: []
+        csrfToken: []
+  /api/v1/requirements/{id}/offers/{offer_id}/availability:
+    post:
+      summary: Create or return the single availability-check draft for an eligible offer
+      operationId: requestOfferAvailability
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: offer_id, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '201':
+          description: Availability-check conversation and exact greeting draft; no message is sent until approved
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    type: object
+                    required: [conversation, question]
+                    properties:
+                      conversation:
+                        $ref: '#/components/schemas/Conversation'
+                      question: {type: string}
+        '400': {description: Offer or requirement is not eligible for an availability question}
+        '404': {description: Requirement or offer not found for this owner}
+        '409': {description: Requirement is not confirmed, requirement changed, or offer listing changed}
+      security:
+      - sessionCookie: []
+        csrfToken: []
+  /api/v1/inbox:
+    get:
+      summary: List the authenticated owner's purchasing inbox
+      operationId: listOwnerInbox
+      responses:
+        '200':
+          description: Owner-scoped request and conversation follow-ups
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/OwnerInboxItem'
+      security:
+      - sessionCookie: []
+  /api/v1/inbox/{id}/read:
+    post:
+      summary: Mark one owner inbox notification read
+      operationId: markOwnerInboxRead
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: Updated owner-scoped notification state; repeat reads preserve the first timestamp
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    $ref: '#/components/schemas/OwnerInboxItem'
+        '400': {description: Invalid notification ID}
+        '401': {description: Authentication required}
+        '403': {description: CSRF failure or active buyer role required}
+        '404': {description: Notification not found or not owned by the authenticated buyer}
+      security:
+      - sessionCookie: []
+        csrfToken: []
+  /api/v1/controls/halt:
+    get:
+      summary: Read workspace emergency outreach halt state
+      operationId: getOutreachHalt
+      responses:
+        '200':
+          description: Current halt state visible to every authenticated workspace actor
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    type: object
+                    required: [enabled, reason]
+                    properties:
+                      enabled: {type: boolean}
+                      reason: {type: string}
+        '401':
+          description: Authentication required
+      security:
+      - sessionCookie: []
+    post:
+      summary: Set or clear the workspace emergency outreach halt
+      operationId: setOutreachHalt
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled, reason]
+              properties:
+                enabled: {type: boolean}
+                reason: {type: string}
+      responses:
+        '200':
+          description: Halt state updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    type: object
+                    required: [enabled]
+                    properties:
+                      enabled: {type: boolean}
+        '401':
+          description: Authentication required
+        '403':
+          description: Administrator role required
+      security:
+      - sessionCookie: []
+        csrfToken: []
+  /api/v1/conversations/{id}/claims:
+    get:
+      summary: List seller evidence inside the authorized owner conversation
+      operationId: listConversationClaims
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: Conversation-scoped claims with provenance and freshness
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/SellerClaim'
+      security:
+      - sessionCookie: []
+    post:
+      summary: Record a seller evidence claim for review
+      operationId: createConversationClaim
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [offer_id, seller_id, field, provenance, source_message_id]
+              properties:
+                offer_id: {type: string, format: uuid}
+                seller_id: {type: integer, format: int64}
+                field: {type: string}
+                value_text: {type: string}
+                value_amount: {type: integer, format: int64}
+                currency: {type: string}
+                provenance: {type: string}
+                evidence_message_id: {type: string}
+                source_message_id: {type: string}
+                expires_at: {type: string, format: date-time}
+      responses:
+        '201':
+          description: Claim recorded as pending review
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    $ref: '#/components/schemas/SellerClaim'
+      security:
+      - sessionCookie: []
+        csrfToken: []
+  /api/v1/claims/{id}/review:
+    post:
+      summary: Review seller evidence claim
+      operationId: reviewSellerClaim
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [approve, version]
+              properties:
+                approve: {type: boolean}
+                note: {type: string}
+                version: {type: integer, format: int64, minimum: 1}
+      responses:
+        '200':
+          description: Claim review recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    $ref: '#/components/schemas/SellerClaim'
+        '409': {description: Stale claim version, listing revision, expiry, or ownership mismatch}
+      security:
+      - sessionCookie: []
+        csrfToken: []
+  /api/v1/conversations/{id}/quotes:
+    get:
+      summary: List versioned quotes visible to the conversation owner
+      operationId: listConversationQuotes
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: Quote versions and status
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/SellerQuote'
+      security:
+      - sessionCookie: []
+    post:
+      summary: Record a synthetic seller quote as an administrator
+      operationId: recordSellerQuote
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [owner_id, seller_id, price_amount, price_currency, price_basis]
+              properties:
+                owner_id: {type: string, format: uuid}
+                seller_id: {type: integer, format: int64}
+                price_amount: {type: integer, format: int64}
+                price_currency: {type: string}
+                price_basis: {type: string}
+                pack_size: {type: integer}
+                quantity: {type: integer}
+                expires_at: {type: string, format: date-time}
+      responses:
+        '201':
+          description: Seller quote recorded; changed quotes revoke stale approvals and cancel unstarted outbound prompts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    $ref: '#/components/schemas/SellerQuote'
+        '400': {description: Incomparable terms, invalid scope, expired quote, or conversation is not open}
+        '403': {description: Administrator role required}
+      security:
+      - sessionCookie: []
+        csrfToken: []
+  /api/v1/conversations/{id}/quotes/decline:
+    post:
+      summary: Record a synthetic seller decline for the current negotiation as an administrator
+      operationId: declineSellerQuote
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [owner_id, seller_id]
+              properties:
+                owner_id: {type: string, format: uuid}
+                seller_id: {type: integer, format: int64}
+      responses:
+        '200':
+          description: Current quote declined; approvals revoked and unstarted prompts cancelled
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    $ref: '#/components/schemas/SellerQuote'
+        '400': {description: No quote is available or conversation is already closed}
+        '403': {description: Administrator role required}
+      security:
+      - sessionCookie: []
+        csrfToken: []
+  /api/v1/conversations/{id}/counter:
+    post:
+      summary: Propose a reviewed nonbinding counter against a current quote
+      operationId: proposeQuoteCounter
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [approval_id, quote_id, price_amount, price_currency, price_basis]
+              properties:
+                approval_id: {type: string, format: uuid}
+                quote_id: {type: string, format: uuid}
+                price_amount: {type: integer, format: int64}
+                price_currency: {type: string}
+                price_basis: {type: string}
+                pack_size: {type: integer}
+                quantity: {type: integer}
+      responses:
+        '201':
+          description: Nonbinding counter draft or supervised send result
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    $ref: '#/components/schemas/SellerQuote'
+        '409': {description: Stale quote, approval, or halt state}
+      security:
+      - sessionCookie: []
+        csrfToken: []
+  /api/v1/conversations/{id}/outcome:
+    get:
+      summary: Read owner-reported outcome
+      operationId: getConversationOutcome
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: Outcome or no outcome
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    nullable: true
+                    allOf:
+                    - $ref: '#/components/schemas/ConversationOutcome'
+      security:
+      - sessionCookie: []
+    post:
+      summary: Record one owner-reported outcome or abandonment
+      operationId: reportConversationOutcome
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [approval_id, outcome]
+              properties:
+                approval_id: {type: string, format: uuid}
+                outcome: {type: string, enum: [bought, declined, abandoned]}
+                notes: {type: string}
+      responses:
+        '200':
+          description: Owner-reported outcome recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    $ref: '#/components/schemas/ConversationOutcome'
+        '409': {description: Missing, reused, revoked, expired, stale, or halted exact outcome approval}
+      security:
+      - sessionCookie: []
+        csrfToken: []
+  /api/v1/action-approvals:
+    get:
+      summary: List approvals owned by the authenticated buyer with current expiry/revocation state
+      operationId: listActionApprovals
+      responses:
+        '200':
+          description: Owner-scoped approvals
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ActionApproval'
+        '401':
+          description: Authentication required
+      security:
+      - sessionCookie: []
+    post:
+      summary: Request an owner approval bound to one exact action digest and terms
+      operationId: createActionApproval
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action_type, conversation_id, expires_at]
+              properties:
+                action_type:
+                  type: string
+                  enum: [counter, availability, disclosure, outcome, purchase_commitment, commitment]
+                purpose: {type: string}
+                conversation_id: {type: string, format: uuid}
+                quote_id: {type: string, format: uuid}
+                price_amount: {type: integer, format: int64}
+                price_currency: {type: string}
+                price_basis: {type: string}
+                pack_size: {type: integer}
+                quantity: {type: integer}
+                content: {type: string}
+                message: {type: string}
+                text: {type: string}
+                outcome: {type: string}
+                notes: {type: string}
+                action_digest: {type: string}
+                terms: {type: object, additionalProperties: true}
+                expires_at: {type: string, format: date-time}
+      responses:
+        '201':
+          description: Approval request created with server-derived exact binding
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    $ref: '#/components/schemas/ActionApproval'
+        '400':
+          description: Unsupported action type or incomplete exact terms
+        '409':
+          description: Stale quote, ineligible terms, or contact approval must use conversation approval
+      security:
+      - sessionCookie: []
+        csrfToken: []
+  /api/v1/action-approvals/{id}/approve:
+    post:
+      summary: Approve the exact action digest as workspace owner
+      operationId: approveActionApproval
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [digest], properties: {digest: {type: string}}}
+      responses:
+        '200':
+          description: Exact action approved
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    $ref: '#/components/schemas/ActionApproval'
+        '409': {description: Expired, stale, or halted approval}
+      security:
+      - sessionCookie: []
+        csrfToken: []
+  /api/v1/action-approvals/{id}/consume:
+    post:
+      summary: Consume an approved exact action once
+      operationId: consumeActionApproval
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [digest], properties: {digest: {type: string}}}
+      responses:
+        '200':
+          description: Approval consumed once
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    $ref: '#/components/schemas/ActionApproval'
+        '409': {description: Used, expired, stale, or halted approval}
+      security:
+      - sessionCookie: []
+        csrfToken: []
+  /api/v1/action-approvals/{id}/revoke:
+    post:
+      summary: Revoke an unused action approval
+      operationId: revokeActionApproval
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: Approval revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    type: object
+                    properties:
+                      status: {type: string, enum: [revoked]}
+        '409': {description: Approval already used or unavailable}
+      security:
+      - sessionCookie: []
+        csrfToken: []
   /api/v1/analytics/prices:
     get:
       summary: Price analytics and 30-day historical trend for product
@@ -1595,6 +2447,10 @@ components:
         linked_discussion_peer_id:
           type: integer
           format: int64
+        linked_discussion_access_hash:
+          type: integer
+          format: int64
+          description: Server-resolved access hash for the linked discussion; send only to the resolver owner.
         capabilities:
           $ref: '#/components/schemas/SourceCapabilities'
         account_has_access:
@@ -1851,6 +2707,9 @@ components:
         max_price_amount:
           type: integer
           minimum: 0
+        price_basis:
+          type: string
+          description: Confirmed maximum price basis (unit, pack, box, carton, total); blank defaults to unit.
         min_quantity:
           type: integer
           minimum: 1
@@ -1868,6 +2727,9 @@ components:
           type: integer
           minimum: 0
           nullable: true
+        price_basis:
+          type: string
+          description: Confirmed maximum price basis (unit, pack, box, carton, total); blank defaults to unit.
         min_quantity:
           type: integer
           minimum: 1
@@ -1920,6 +2782,252 @@ components:
           type: integer
           format: int64
           description: Related peer only; buyer assignments never inherit.
+    QueueMessage:
+      type: object
+      required: [id, sender, text, status, sent_at, delivered]
+      properties:
+        id: {type: string, description: Outbound UUID or inbound peer:message identity}
+        sender: {type: string, enum: [assistant, seller]}
+        text: {type: string}
+        status:
+          type: string
+          enum: [queued, sending, sent, delivered, uncertain, failed, exhausted, cancelled, received]
+        sent_at: {type: string, format: date-time}
+        delivered: {type: boolean}
+        telegram_message_id: {type: integer, format: int64, nullable: true}
+        last_error: {type: string, nullable: true}
+        attempts: {type: integer}
+        claim_generation: {type: integer, format: int64}
+        uncertain_reason: {type: string}
+        cancel_reason: {type: string}
+        recovery_count: {type: integer}
+        resume_count: {type: integer}
+        approval_id: {type: string}
+        approval_status:
+          type: string
+          enum: [pending, approved, used, revoked, expired, ""]
+        action_digest: {type: string}
+        content_digest: {type: string}
+        send_started_at: {type: string, format: date-time, nullable: true}
+        claimed_at: {type: string, format: date-time, nullable: true}
+        available_at: {type: string, format: date-time}
+        approval_expires_at: {type: string, format: date-time, nullable: true}
+        approval_revoked_at: {type: string, format: date-time, nullable: true}
+    OwnerRequirementVersion:
+      type: object
+      required: [requirement_id, version, raw_text, product_candidates, clarifications, digest, status, created_at]
+      properties:
+        requirement_id: {type: string, format: uuid}
+        version: {type: integer, minimum: 1}
+        raw_text: {type: string}
+        product_id: {type: string, format: uuid}
+        product_candidates:
+          type: array
+          items:
+            type: object
+            required: [product_id, name, confidence, reason]
+            properties:
+              product_id: {type: string, format: uuid}
+              name: {type: string}
+              confidence: {type: number}
+              reason: {type: string}
+        quantity: {type: integer}
+        unit: {type: string}
+        location: {type: string}
+        deadline: {type: string, format: date-time}
+        max_price_amount: {type: integer, format: int64}
+        max_price_currency: {type: string}
+        price_basis: {type: string}
+        required_attributes: {type: object, additionalProperties: true}
+        clarifications:
+          type: array
+          items:
+            type: object
+            required: [field, message, blocking]
+            properties:
+              field: {type: string}
+              message: {type: string}
+              blocking: {type: boolean}
+        digest: {type: string}
+        status: {type: string}
+        activated_interest_id: {type: string, format: uuid}
+        activated_interest_version: {type: integer, format: int64}
+        created_at: {type: string, format: date-time}
+        confirmed_at: {type: string, format: date-time}
+    OwnerRequirement:
+      type: object
+      required: [id, status, current_version, created_at, updated_at]
+      properties:
+        id: {type: string, format: uuid}
+        status: {type: string, enum: [draft, confirmed, abandoned]}
+        current_version: {type: integer}
+        confirmed_version: {type: integer}
+        current:
+          $ref: '#/components/schemas/OwnerRequirementVersion'
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    OwnerInboxItem:
+      type: object
+      required: [id, kind, subject, body, requirement_id, created_at]
+      properties:
+        id: {type: string, format: uuid}
+        kind: {type: string}
+        subject: {type: string}
+        body: {type: string}
+        requirement_id: {type: string, format: uuid, nullable: true}
+        read_at: {type: string, format: date-time, nullable: true}
+        created_at: {type: string, format: date-time}
+    RequirementShortlist:
+      type: object
+      required: [id, requirement_id, requirement_version, abstained, reason, uncertainty, items, alternatives]
+      properties:
+        id: {type: string, format: uuid}
+        requirement_id: {type: string, format: uuid}
+        requirement_version: {type: integer}
+        cohort_key: {type: string}
+        sample_size: {type: integer}
+        abstained: {type: boolean}
+        reason: {type: string}
+        uncertainty: {type: string}
+        items:
+          type: array
+          items:
+            type: object
+            required: [offer_id, product_id, seller_id, quantity, rank, rationale, evidence]
+            properties:
+              offer_id: {type: string, format: uuid}
+              product_id: {type: string, format: uuid}
+              seller_id: {type: integer, format: int64}
+              price_amount: {type: integer, format: int64}
+              currency: {type: string}
+              price_basis: {type: string}
+              pack_size: {type: integer}
+              quantity: {type: integer}
+              unit_price_toman: {type: integer, format: int64}
+              rank: {type: integer}
+              tied: {type: boolean}
+              rationale: {type: string}
+              unknowns:
+                type: array
+                items: {type: string}
+              clarification_required: {type: boolean}
+              evidence:
+                type: object
+                required: [offer_id, source_message_id, revision_at, content_hash, seller_id]
+                properties:
+                  offer_id: {type: string, format: uuid}
+                  source_message_id: {type: string}
+                  source_item_key: {type: string}
+                  revision_at: {type: string, format: date-time}
+                  content_hash: {type: string}
+                  seller_id: {type: integer, format: int64}
+                  seller_city: {type: string}
+        alternatives:
+          type: array
+          items:
+            type: object
+            required: [key, sample_size, priced_size, reason]
+            properties:
+              key: {type: string}
+              sample_size: {type: integer}
+              priced_size: {type: integer}
+              median_toman: {type: integer, format: int64}
+              reason: {type: string}
+        created_at: {type: string, format: date-time}
+    SellerClaim:
+      type: object
+      required: [id, conversation_id, offer_id, seller_id, field, value_text, provenance, source_message_id, status, conflict, version, stale, expired, created_at]
+      properties:
+        id: {type: string, format: uuid}
+        conversation_id: {type: string, format: uuid}
+        offer_id: {type: string, format: uuid}
+        seller_id: {type: integer, format: int64}
+        telegram_account_id: {type: integer, format: int64}
+        source_message_id: {type: string}
+        field: {type: string}
+        value_text: {type: string}
+        value_amount: {type: integer, format: int64}
+        currency: {type: string}
+        provenance: {type: string}
+        evidence_message_id: {type: string}
+        status: {type: string, enum: [pending, approved, rejected, superseded]}
+        conflict: {type: boolean}
+        expires_at: {type: string, format: date-time}
+        reviewed_by: {type: string, format: uuid}
+        reviewed_at: {type: string, format: date-time}
+        review_note: {type: string}
+        listing_revision: {type: string, format: date-time}
+        version: {type: integer, format: int64}
+        stale: {type: boolean}
+        expired: {type: boolean}
+        created_at: {type: string, format: date-time}
+    SellerQuote:
+      type: object
+      required: [id, conversation_id, seller_id, version, round, max_rounds, direction, price_amount, price_currency, price_basis, status, nonbinding, created_at]
+      properties:
+        id: {type: string, format: uuid}
+        conversation_id: {type: string, format: uuid}
+        seller_id: {type: integer, format: int64}
+        product_id: {type: string, format: uuid}
+        listing_revision: {type: string, format: date-time}
+        version: {type: integer}
+        round: {type: integer}
+        max_rounds: {type: integer}
+        direction: {type: string, enum: [seller, buyer]}
+        price_amount: {type: integer, format: int64}
+        price_currency: {type: string}
+        price_basis: {type: string}
+        unit: {type: string}
+        pack_size: {type: integer}
+        quantity: {type: integer}
+        expires_at: {type: string, format: date-time}
+        status: {type: string, enum: [pending, countered, accepted, declined, superseded]}
+        nonbinding: {type: boolean}
+        exhausted: {type: boolean}
+        created_by: {type: string, format: uuid}
+        created_at: {type: string, format: date-time}
+    ConversationOutcome:
+      type: object
+      required: [conversation_id, seller_id, outcome, reported_by, created_at]
+      properties:
+        conversation_id: {type: string, format: uuid}
+        offer_id: {type: string, format: uuid}
+        product_id: {type: string, format: uuid}
+        seller_id: {type: integer, format: int64}
+        outcome: {type: string, enum: [bought, declined, abandoned]}
+        notes: {type: string}
+        reported_by: {type: string, format: uuid}
+        created_at: {type: string, format: date-time}
+    ActionApproval:
+      type: object
+      required: [id, action_type, binding_version, action_digest, terms, status, expires_at, created_at]
+      properties:
+        id: {type: string, format: uuid}
+        workspace_id: {type: string, format: uuid}
+        action_type: {type: string}
+        purpose: {type: string}
+        conversation_id: {type: string, format: uuid}
+        telegram_account_id: {type: integer, format: int64}
+        peer_id: {type: integer, format: int64}
+        requirement_id: {type: string, format: uuid}
+        requirement_version: {type: integer}
+        offer_id: {type: string, format: uuid}
+        listing_revision: {type: string, format: date-time}
+        quote_id: {type: string, format: uuid}
+        quote_version: {type: integer}
+        action_identity: {type: string, format: uuid}
+        binding_version: {type: integer}
+        consumed_entity_type: {type: string}
+        consumed_entity_id: {type: string, format: uuid}
+        action_digest: {type: string}
+        terms: {type: object, additionalProperties: true}
+        status: {type: string, enum: [pending, approved, used, revoked, expired]}
+        expires_at: {type: string, format: date-time}
+        approved_by: {type: string, format: uuid}
+        approved_at: {type: string, format: date-time}
+        used_at: {type: string, format: date-time}
+        revoked_at: {type: string, format: date-time}
+        created_at: {type: string, format: date-time}
     Conversation:
       type: object
       required:
@@ -1933,20 +3041,58 @@ components:
       properties:
         id: *id008
         owner_id: *id008
+        draft_key: {type: string}
         offer_id: *id008
         product_id: *id008
+        interest_id: *id008
         seller_id: *id010
-        state: *id007
+        state:
+          type: string
+          enum: [NEW, AWAITING_CONSENT, AWAITING_APPROVAL, ACTIVE, WAITING_FOR_REPLY, COMPLETED, DECLINED, OPTED_OUT, PAUSED, CLOSED, CANCELLED]
+        outcome:
+          type: string
+          enum: [bought, declined, abandoned]
         consent_granted: *id011
+        approved_by_user_id: *id008
+        approved_at: {type: string, format: date-time}
+        approval_offer_revision_at: {type: string, format: date-time}
+        approval_source_message_id: {type: string}
+        approval_source_item_key: {type: string}
+        approval_interest_version: {type: integer, format: int64}
+        approval_expires_at: {type: string, format: date-time}
+        approval_purpose: {type: string}
+        approval_policy_version: {type: string}
+        approval_telegram_account_id: {type: integer, format: int64}
+        approval_peer_id: {type: integer, format: int64}
+        approval_requirement_id: *id008
+        approval_requirement_version: {type: integer}
+        approval_action_id: *id008
+        approval_action_digest: {type: string}
+        approval_price_amount: {type: integer, format: int64}
+        approval_price_currency: {type: string}
+        approval_price_basis: {type: string}
+        approval_pack_size: {type: integer}
+        approval_quantity: {type: integer}
+        approval_legacy: {type: boolean}
+        purpose: {type: string}
+        questions_asked_count: *id010
+        max_questions: *id010
         missing_fields:
           type: array
           items: *id007
         collected_data:
           type: object
           additionalProperties: true
-        questions_asked_count: *id010
+        notes: {type: string}
+        invalidated_at: {type: string, format: date-time}
+        invalidated_reason: {type: string}
+        created_at: {type: string, format: date-time}
         updated_at: *id009
         version: *id010
+        offer:
+          $ref: '#/components/schemas/Offer'
+        product:
+          $ref: '#/components/schemas/Product'
     Session:
       type: object
       required:

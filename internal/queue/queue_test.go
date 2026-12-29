@@ -476,13 +476,22 @@ func TestConsumerRetryThenDeadLetter(t *testing.T) {
 	if v, _ := e.Values["reason"].(string); v != "retry limit exceeded" {
 		t.Fatalf("dead-letter reason = %q, want %q", v, "retry limit exceeded")
 	}
-	raw, _ := e.Values["entry"].(string)
-	var entry map[string]any
-	if err := json.Unmarshal([]byte(raw), &entry); err != nil {
-		t.Fatalf("dead-letter entry is not valid JSON: %v (%q)", err, raw)
+	// A tombstone carries identity and failure metadata only. Raw text and the
+	// original payload stay in MongoDB under retention and access policy.
+	if _, ok := e.Values["entry"]; ok {
+		t.Fatalf("dead-letter copied the original payload: %v", e.Values)
 	}
-	if _, ok := entry["payload"]; !ok {
-		t.Fatalf("dead-letter entry missing original payload: %v", entry)
+	if _, ok := e.Values["chat_id"]; !ok {
+		t.Fatalf("dead-letter missing chat_id: %v", e.Values)
+	}
+	if _, ok := e.Values["msg_id"]; !ok {
+		t.Fatalf("dead-letter missing msg_id: %v", e.Values)
+	}
+	if _, ok := e.Values["revision_at"]; !ok {
+		t.Fatalf("dead-letter missing revision_at: %v", e.Values)
+	}
+	if _, ok := e.Values["message_text"]; ok {
+		t.Fatalf("dead-letter leaked message text: %v", e.Values)
 	}
 }
 

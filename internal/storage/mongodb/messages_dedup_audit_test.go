@@ -30,6 +30,12 @@ func dedupFixture(t *testing.T) *MessagesRepo {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Database.Drop(ctx); _ = db.Close(ctx) })
+	// Connect is intentionally read-only startup. This fixture owns a fresh
+	// disposable database, so it must explicitly prepare the collections and
+	// unique/query indexes before exercising the production write path.
+	if err := db.Prepare(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
 	return NewMessagesRepo(db)
 }
 

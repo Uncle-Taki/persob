@@ -37,14 +37,14 @@ func (r *TelegramSourceRepo) Create(ctx context.Context, s *domain.TelegramSourc
 	query := `
 		INSERT INTO telegram_sources (
 			id, owner_id, telegram_peer_id, telegram_access_hash, username, title,
-			source_type, access_type, expected_type, detected_type, linked_discussion_peer_id,
+			source_type, access_type, expected_type, detected_type, linked_discussion_peer_id, linked_discussion_access_hash,
 			capabilities, is_active, ingestion_status, last_message_id, last_synced_at,
 			created_at, updated_at,external_llm_allowed
 		) VALUES (
 			$1, $2, $3, $4, $5, $6,
-			$7, $8, $9, $10, $11,
-			$12, $13, $14, $15, $16,
-			$17, $18,$19
+			$7, $8, $9, $10, $11, $12,
+			$13, $14, $15, $16, $17,
+			$18, $19,$20
 		)
 		ON CONFLICT (workspace_id, telegram_peer_id) DO UPDATE SET
 			is_active=CASE WHEN telegram_sources.deleted_at IS NOT NULL THEN EXCLUDED.is_active ELSE telegram_sources.is_active END,ingestion_status=CASE WHEN telegram_sources.deleted_at IS NOT NULL THEN EXCLUDED.ingestion_status ELSE telegram_sources.ingestion_status END,deleted_at=NULL,external_llm_allowed=EXCLUDED.external_llm_allowed,telegram_access_hash=EXCLUDED.telegram_access_hash,title = EXCLUDED.title,
@@ -53,6 +53,7 @@ func (r *TelegramSourceRepo) Create(ctx context.Context, s *domain.TelegramSourc
 			access_type = EXCLUDED.access_type,
 			detected_type = EXCLUDED.detected_type,
 			linked_discussion_peer_id = EXCLUDED.linked_discussion_peer_id,
+			linked_discussion_access_hash = EXCLUDED.linked_discussion_access_hash,
 			capabilities = EXCLUDED.capabilities,
 			updated_at = EXCLUDED.updated_at
 		RETURNING id, created_at, updated_at,workspace_id,owner_id,is_active,ingestion_status
@@ -66,7 +67,7 @@ func (r *TelegramSourceRepo) Create(ctx context.Context, s *domain.TelegramSourc
 
 	err = r.db.Pool.QueryRow(ctx, query,
 		s.ID, s.OwnerID, s.TelegramPeerID, s.TelegramAccessHash, s.Username, s.Title,
-		string(s.SourceType), string(s.AccessType), expectedTypeStr, string(s.DetectedType), s.LinkedDiscussionPeerID,
+		string(s.SourceType), string(s.AccessType), expectedTypeStr, string(s.DetectedType), s.LinkedDiscussionPeerID, s.LinkedDiscussionAccessHash,
 		capsJSON, s.IsActive, string(s.IngestionStatus), s.LastMessageID, s.LastSyncedAt,
 		s.CreatedAt, s.UpdatedAt, s.ExternalLLMAllowed,
 	).Scan(&s.ID, &s.CreatedAt, &s.UpdatedAt, &s.WorkspaceID, &s.OwnerID, &s.IsActive, &s.IngestionStatus)
@@ -82,7 +83,7 @@ func (r *TelegramSourceRepo) GetByID(ctx context.Context, id uuid.UUID) (*domain
 	query := `
 		SELECT 
 			id, owner_id, telegram_peer_id, telegram_access_hash, username, title,
-			source_type, access_type, expected_type, detected_type, linked_discussion_peer_id,
+			source_type, access_type, expected_type, detected_type, linked_discussion_peer_id, linked_discussion_access_hash,
 			capabilities, is_active, ingestion_status, last_message_id, last_synced_at,
 			created_at, updated_at,external_llm_allowed,workspace_id
 		FROM telegram_sources
@@ -94,7 +95,7 @@ func (r *TelegramSourceRepo) GetByID(ctx context.Context, id uuid.UUID) (*domain
 
 	err := r.db.Pool.QueryRow(ctx, query, id).Scan(
 		&s.ID, &s.OwnerID, &s.TelegramPeerID, &s.TelegramAccessHash, &s.Username, &s.Title,
-		&s.SourceType, &s.AccessType, &expectedType, &s.DetectedType, &s.LinkedDiscussionPeerID,
+		&s.SourceType, &s.AccessType, &expectedType, &s.DetectedType, &s.LinkedDiscussionPeerID, &s.LinkedDiscussionAccessHash,
 		&capsJSON, &s.IsActive, &s.IngestionStatus, &s.LastMessageID, &s.LastSyncedAt,
 		&s.CreatedAt, &s.UpdatedAt, &s.ExternalLLMAllowed, &s.WorkspaceID,
 	)
@@ -119,7 +120,7 @@ func (r *TelegramSourceRepo) GetByPeerID(ctx context.Context, ownerID uuid.UUID,
 	query := `
 		SELECT 
 			id, owner_id, telegram_peer_id, telegram_access_hash, username, title,
-			source_type, access_type, expected_type, detected_type, linked_discussion_peer_id,
+			source_type, access_type, expected_type, detected_type, linked_discussion_peer_id, linked_discussion_access_hash,
 			capabilities, is_active, ingestion_status, last_message_id, last_synced_at,
 			created_at, updated_at,external_llm_allowed,workspace_id
 		FROM telegram_sources
@@ -131,7 +132,7 @@ func (r *TelegramSourceRepo) GetByPeerID(ctx context.Context, ownerID uuid.UUID,
 
 	err := r.db.Pool.QueryRow(ctx, query, ownerID, peerID).Scan(
 		&s.ID, &s.OwnerID, &s.TelegramPeerID, &s.TelegramAccessHash, &s.Username, &s.Title,
-		&s.SourceType, &s.AccessType, &expectedType, &s.DetectedType, &s.LinkedDiscussionPeerID,
+		&s.SourceType, &s.AccessType, &expectedType, &s.DetectedType, &s.LinkedDiscussionPeerID, &s.LinkedDiscussionAccessHash,
 		&capsJSON, &s.IsActive, &s.IngestionStatus, &s.LastMessageID, &s.LastSyncedAt,
 		&s.CreatedAt, &s.UpdatedAt, &s.ExternalLLMAllowed, &s.WorkspaceID,
 	)
@@ -156,7 +157,7 @@ func (r *TelegramSourceRepo) ListByOwner(ctx context.Context, ownerID uuid.UUID)
 	query := `
 		SELECT 
 			id, owner_id, telegram_peer_id, telegram_access_hash, username, title,
-			source_type, access_type, expected_type, detected_type, linked_discussion_peer_id,
+			source_type, access_type, expected_type, detected_type, linked_discussion_peer_id, linked_discussion_access_hash,
 			capabilities, is_active, ingestion_status, last_message_id, last_synced_at,
 			created_at, updated_at,external_llm_allowed,workspace_id
 		FROM telegram_sources
@@ -177,7 +178,7 @@ func (r *TelegramSourceRepo) ListByOwner(ctx context.Context, ownerID uuid.UUID)
 
 		if err := rows.Scan(
 			&s.ID, &s.OwnerID, &s.TelegramPeerID, &s.TelegramAccessHash, &s.Username, &s.Title,
-			&s.SourceType, &s.AccessType, &expectedType, &s.DetectedType, &s.LinkedDiscussionPeerID,
+			&s.SourceType, &s.AccessType, &expectedType, &s.DetectedType, &s.LinkedDiscussionPeerID, &s.LinkedDiscussionAccessHash,
 			&capsJSON, &s.IsActive, &s.IngestionStatus, &s.LastMessageID, &s.LastSyncedAt,
 			&s.CreatedAt, &s.UpdatedAt, &s.ExternalLLMAllowed, &s.WorkspaceID,
 		); err != nil {
@@ -200,7 +201,7 @@ func (r *TelegramSourceRepo) ListActiveSources(ctx context.Context) ([]*domain.T
 	query := `
 		SELECT 
 			id, owner_id, telegram_peer_id, telegram_access_hash, username, title,
-			source_type, access_type, expected_type, detected_type, linked_discussion_peer_id,
+			source_type, access_type, expected_type, detected_type, linked_discussion_peer_id, linked_discussion_access_hash,
 			capabilities, is_active, ingestion_status, last_message_id, last_synced_at,
 			created_at, updated_at,external_llm_allowed,workspace_id
 		FROM telegram_sources
@@ -221,7 +222,7 @@ func (r *TelegramSourceRepo) ListActiveSources(ctx context.Context) ([]*domain.T
 
 		if err := rows.Scan(
 			&s.ID, &s.OwnerID, &s.TelegramPeerID, &s.TelegramAccessHash, &s.Username, &s.Title,
-			&s.SourceType, &s.AccessType, &expectedType, &s.DetectedType, &s.LinkedDiscussionPeerID,
+			&s.SourceType, &s.AccessType, &expectedType, &s.DetectedType, &s.LinkedDiscussionPeerID, &s.LinkedDiscussionAccessHash,
 			&capsJSON, &s.IsActive, &s.IngestionStatus, &s.LastMessageID, &s.LastSyncedAt,
 			&s.CreatedAt, &s.UpdatedAt, &s.ExternalLLMAllowed, &s.WorkspaceID,
 		); err != nil {
@@ -241,6 +242,13 @@ func (r *TelegramSourceRepo) ListActiveSources(ctx context.Context) ([]*domain.T
 }
 
 func (r *TelegramSourceRepo) UpdateStatus(ctx context.Context, id uuid.UUID, status domain.IngestionStatus, isActive *bool) error {
+	if status != domain.IngestionStatusActive || (isActive != nil && !*isActive) {
+		releaseBoundary, lockErr := r.db.SendBoundaryLock(ctx, true)
+		if lockErr != nil {
+			return lockErr
+		}
+		defer releaseBoundary.Release()
+	}
 	tx, err := r.db.Pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -259,6 +267,34 @@ func (r *TelegramSourceRepo) UpdateStatus(ctx context.Context, id uuid.UUID, sta
 	}
 	if cmd.RowsAffected() == 0 {
 		return errors.New("source not found")
+	}
+	if status != domain.IngestionStatusActive || (isActive != nil && !*isActive) {
+		if _, err = tx.Exec(ctx, `UPDATE action_approvals a SET status='revoked',revoked_at=NOW()
+			FROM conversations c JOIN offers o ON o.id=c.offer_id
+			WHERE a.conversation_id=c.id AND o.source_id=$1
+			  AND a.revoked_at IS NULL AND a.status IN ('pending','approved','used')`, id); err != nil {
+			return fmt.Errorf("revoke source approvals: %w", err)
+		}
+		if _, err = tx.Exec(ctx, `UPDATE conversations c SET invalidated_at=COALESCE(c.invalidated_at,NOW()),
+			draft_key=NULL,invalidated_reason='source_disabled',approved_at=NULL,approval_expires_at=NULL,
+			approval_action_id=NULL,approval_action_digest='',approval_requirement_id=NULL,approval_requirement_version=NULL,
+			version=c.version+1,updated_at=NOW()
+			FROM offers o WHERE c.offer_id=o.id AND o.source_id=$1 AND c.invalidated_at IS NULL`, id); err != nil {
+			return fmt.Errorf("invalidate source conversations: %w", err)
+		}
+		if _, err = tx.Exec(ctx, `UPDATE outbound_messages SET status='cancelled',cancel_reason='source_disabled',claimed_at=NULL,
+			last_error='Source disabled'
+			WHERE conversation_id IN (SELECT c.id FROM conversations c JOIN offers o ON o.id=c.offer_id WHERE o.source_id=$1)
+			AND (status IN ('queued','failed') OR (status='sending' AND send_started_at IS NULL))`, id); err != nil {
+			return fmt.Errorf("cancel source outbound work: %w", err)
+		}
+		if _, err = tx.Exec(ctx, `UPDATE outbound_messages m SET status='uncertain',uncertain_reason='source_disabled_during_send',
+			last_error='Delivery outcome requires review'
+			FROM conversations c JOIN offers o ON o.id=c.offer_id
+			WHERE m.conversation_id=c.id AND o.source_id=$1
+			  AND m.status='sending' AND m.send_started_at IS NOT NULL`, id); err != nil {
+			return fmt.Errorf("mark source uncertain work: %w", err)
+		}
 	}
 	if _, err = tx.Exec(ctx, `UPDATE source_crawls SET status='paused',claim_token=NULL,lease_until=NULL,updated_at=NOW()
  WHERE source_id=$1 AND status IN ('queued','running','waiting')
@@ -284,15 +320,57 @@ func (r *TelegramSourceRepo) UpdateSyncCheckpoint(ctx context.Context, id uuid.U
 }
 
 func (r *TelegramSourceRepo) Delete(ctx context.Context, id uuid.UUID, ownerID uuid.UUID) error {
-	query := `DELETE FROM telegram_sources WHERE id = $1 AND owner_id = $2`
-	cmd, err := r.db.Pool.Exec(ctx, query, id, ownerID)
+	releaseBoundary, err := r.db.SendBoundaryLock(ctx, true)
+	if err != nil {
+		return fmt.Errorf("acquire send boundary: %w", err)
+	}
+	defer releaseBoundary.Release()
+	tx, err := r.db.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var exists bool
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM telegram_sources WHERE id=$1 AND owner_id=$2 FOR UPDATE)`,
+		id, ownerID).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return errors.New("source not found")
+	}
+	if _, err = tx.Exec(ctx, `UPDATE action_approvals a SET status='revoked',revoked_at=NOW()
+		FROM conversations c JOIN offers o ON o.id=c.offer_id
+		WHERE a.conversation_id=c.id AND o.source_id=$1
+		  AND a.revoked_at IS NULL AND a.status IN ('pending','approved','used')`, id); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `UPDATE outbound_messages m SET status='cancelled',cancel_reason='source_removed',claimed_at=NULL
+		FROM conversations c JOIN offers o ON o.id=c.offer_id
+		WHERE m.conversation_id=c.id AND o.source_id=$1
+		  AND (m.status IN ('queued','failed') OR (m.status='sending' AND m.send_started_at IS NULL))`, id); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `UPDATE outbound_messages m SET status='uncertain',uncertain_reason='source_removed_during_send'
+		FROM conversations c JOIN offers o ON o.id=c.offer_id
+		WHERE m.conversation_id=c.id AND o.source_id=$1
+		  AND m.status='sending' AND m.send_started_at IS NOT NULL`, id); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `UPDATE conversations c SET invalidated_at=COALESCE(c.invalidated_at,NOW()),
+		draft_key=NULL,invalidated_reason='source_removed',approved_at=NULL,approval_expires_at=NULL,
+		approval_action_id=NULL,approval_action_digest='',approval_requirement_id=NULL,approval_requirement_version=NULL,
+		version=c.version+1,updated_at=NOW()
+		FROM offers o WHERE c.offer_id=o.id AND o.source_id=$1 AND c.invalidated_at IS NULL`, id); err != nil {
+		return err
+	}
+	cmd, err := tx.Exec(ctx, `DELETE FROM telegram_sources WHERE id = $1 AND owner_id = $2`, id, ownerID)
 	if err != nil {
 		return fmt.Errorf("delete telegram source: %w", err)
 	}
 	if cmd.RowsAffected() == 0 {
 		return errors.New("source not found")
 	}
-	return nil
+	return tx.Commit(ctx)
 }
 
 // PeerMonitoringStatus distinguishes a paused normalized source from no registry

@@ -38,6 +38,30 @@ func NewManager(c *config.Config, p *postgres.ConversationRepo, m *mongodb.Conve
 }
 func (m *Manager) SetSellerRepo(r *postgres.SellerProfileRepo) { m.sellerRepo = r }
 func (m *Manager) InitConversation(ctx context.Context, o *domain.Offer, missing []domain.MissingField) (*domain.Conversation, error) {
+	return m.InitConversationForPurpose(ctx, o, missing, domain.PurposeListingIntake)
+}
+
+// InitConversationForPurpose creates a supervised draft for one explicit
+// purpose. A price-clarification draft is limited to the price question and
+// carries its own approval purpose.
+func (m *Manager) InitConversationForPurpose(ctx context.Context, o *domain.Offer, missing []domain.MissingField, purpose string) (*domain.Conversation, error) {
+	c, err := m.DraftIntent(ctx, o, missing, purpose)
+	if err != nil || c == nil {
+		return nil, err
+	}
+	if err := m.pgConvRepo.Create(ctx, c); err != nil {
+		return nil, err
+	}
+	return m.pgConvRepo.GetByID(ctx, c.ID)
+}
+
+// DraftIntent constructs the supervised draft that would be created for one
+// offer without persisting it. Ingestion uses this to write matches and draft
+// intents in the same message-revision transaction.
+func (m *Manager) DraftIntent(ctx context.Context, o *domain.Offer, missing []domain.MissingField, purpose string) (*domain.Conversation, error) {
+	if !domain.ValidPurpose(purpose) {
+		return nil, fmt.Errorf("unsupported conversation purpose")
+	}
 	if len(missing) == 0 || o.SellerID <= 0 {
 		return nil, nil
 	}
@@ -54,24 +78,41 @@ func (m *Manager) InitConversation(ctx context.Context, o *domain.Offer, missing
 	if owner == nil {
 		owner = m.cfg.OwnerID()
 	}
-	// One active seller-purpose draft per operator/account; related offers remain in matches.
-	key := owner.String() + ":" + fmt.Sprint(o.SellerID) + ":listing_intake"
-	c := &domain.Conversation{ID: uuid.New(), OwnerID: owner, DraftKey: key, OriginKey: owner.String() + ":" + o.ID.String() + ":" + fmt.Sprint(o.SourceRevisionAt.UnixNano()), OfferID: &o.ID, SellerID: o.SellerID, ProductID: o.ProductID, State: domain.ConvStateAwaitingApproval, MissingFields: missing, CollectedData: map[string]any{}, MaxQuestions: m.cfg.ConversationMaxQuestions, Notes: "Draft for a matching purchase interest"}
-	if err := m.pgConvRepo.Create(ctx, c); err != nil {
-		return nil, err
+	ownerValue := uuid.Nil
+	if owner != nil {
+		ownerValue = *owner
 	}
-	return m.pgConvRepo.GetByID(ctx, c.ID)
+	// One active seller-purpose draft per operator/account; related offers remain in matches.
+	key := owner.String() + ":" + fmt.Sprint(o.SellerID) + ":" + purpose
+	c := &domain.Conversation{ID: uuid.New(), OwnerID: owner, DraftKey: key, OriginKey: domain.DraftOriginKey(ownerValue, o), OfferID: &o.ID, SellerID: o.SellerID, ProductID: o.ProductID, State: domain.ConvStateAwaitingApproval, Purpose: purpose, MissingFields: missing, CollectedData: map[string]any{}, MaxQuestions: m.cfg.ConversationMaxQuestions, Notes: "Draft for a matching purchase interest"}
+	if purpose == domain.PurposePriceClarification {
+		c.MaxQuestions = 1
+		c.Notes = "Supervised price clarification for a capped requirement"
+	}
+	if purpose == domain.PurposeAvailabilityCheck {
+		c.MaxQuestions = 1
+		c.Notes = "Supervised availability question; the seller answer is scoped evidence"
+	}
+	return c, nil
 }
 func (m *Manager) Approve(ctx context.Context, id, user uuid.UUID) error {
-	return m.approve(ctx, id, user, false)
+	return m.approve(ctx, id, user, false, "")
+}
+
+func (m *Manager) ApproveWithMessage(ctx context.Context, id, user uuid.UUID, message string) error {
+	return m.approve(ctx, id, user, false, message)
 }
 
 // ApproveAsAdmin preserves the buyer as owner while recording the approving administrator.
 func (m *Manager) ApproveAsAdmin(ctx context.Context, id, admin uuid.UUID) error {
-	return m.approve(ctx, id, admin, true)
+	return m.approve(ctx, id, admin, true, "")
 }
 
-func (m *Manager) approve(ctx context.Context, id, actor uuid.UUID, administrator bool) error {
+func (m *Manager) ApproveAsAdminWithMessage(ctx context.Context, id, admin uuid.UUID, message string) error {
+	return m.approve(ctx, id, admin, true, message)
+}
+
+func (m *Manager) approve(ctx context.Context, id, actor uuid.UUID, administrator bool, message string) error {
 	if !m.cfg.OutreachEnabled {
 		return fmt.Errorf("outreach is disabled by configuration")
 	}
@@ -94,59 +135,37 @@ func (m *Manager) approve(ctx context.Context, id, actor uuid.UUID, administrato
 			return fmt.Errorf("buyer account, interest, or source grant is no longer active")
 		}
 	}
-	if c.State != domain.ConvStateAwaitingApproval {
-		return fmt.Errorf("conversation is not awaiting approval")
-	}
-	if m.sellerRepo != nil {
-		p, err := m.sellerRepo.GetByID(ctx, c.SellerID)
-		if err != nil {
-			return err
+	// The repository rechecks the exact terms under lock and binds the
+	// approval to the listing revision, requirement version, executor account,
+	// approved pricing terms and a deadline. A missing authenticated account
+	// fails closed rather than assigning a sender at dispatch time.
+	greeting := strings.TrimSpace(message)
+	if greeting == "" {
+		greeting = "سلام! من دستیار خودکار پرسو هستم. برای تکمیل مشخصات آگهی شما مایل هستید چند سؤال کوتاه بپرسم؟"
+		if c.Purpose == domain.PurposePriceClarification {
+			greeting = "سلام! برای بررسی قیمت این آگهی اجازه می‌دهید یک سؤال کوتاه درباره قیمت نهایی بپرسم؟"
 		}
-		if p != nil && (p.OptedOut || (p.CooldownUntil != nil && p.CooldownUntil.After(time.Now()))) {
-			return fmt.Errorf("seller is not eligible for outreach")
+		if c.Purpose == domain.PurposeAvailabilityCheck {
+			greeting = "سلام! برای بررسی موجود بودن این کالا اجازه می‌دهید یک سؤال کوتاه درباره موجودی و مقدار فعلی بپرسم؟"
 		}
 	}
-	now := time.Now().UTC()
-	c.ApprovedAt = &now
-	c.ApprovedByUserID = &actor
-	c.State = domain.ConvStateAwaitingConsent
-	return m.pgConvRepo.SaveProgress(ctx, c, "سلام! من دستیار خودکار پرسو هستم. برای تکمیل مشخصات آگهی شما مایل هستید چند سؤال کوتاه بپرسم؟")
+	if len([]rune(greeting)) > 2000 {
+		return fmt.Errorf("exact contact message is too long")
+	}
+	_, err = m.pgConvRepo.ApproveConversation(ctx, id, actor, administrator, m.cfg.TelegramAccountID, greeting)
+	return err
 }
 func (m *Manager) Pause(ctx context.Context, id uuid.UUID) error {
-	return m.setState(ctx, id, domain.ConvStatePaused)
+	return m.pgConvRepo.Pause(ctx, id)
 }
 func (m *Manager) Resume(ctx context.Context, id uuid.UUID) (*domain.Conversation, error) {
-	c, err := m.pgConvRepo.GetByID(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	if c == nil {
-		return nil, fmt.Errorf("conversation not found")
-	}
-	if c.State != domain.ConvStatePaused {
-		return nil, fmt.Errorf("only paused conversations can be resumed")
-	}
-	var target domain.ConversationState
-	if c.ApprovedAt == nil {
-		target = domain.ConvStateAwaitingApproval
-	} else if !c.ConsentGranted {
-		target = domain.ConvStateAwaitingConsent
-	} else if c.QuestionsAskedCount > 0 {
-		target = domain.ConvStateWaitingForReply
-	} else {
-		target = domain.ConvStateActive
-	}
-	if err = Transition(c.State, target); err != nil {
-		return nil, err
-	}
-	c.State = target
-	if err = m.pgConvRepo.SaveProgress(ctx, c, ""); err != nil {
-		return nil, err
-	}
-	return c, nil
+	return m.pgConvRepo.Resume(ctx, id)
 }
+
+// Close is an operator cancellation, not a seller decline and not a successful
+// completion. Pending work is cancelled in the same transaction.
 func (m *Manager) Close(ctx context.Context, id uuid.UUID) error {
-	return m.setState(ctx, id, domain.ConvStateCompleted)
+	return m.pgConvRepo.Cancel(ctx, id)
 }
 func (m *Manager) setState(ctx context.Context, id uuid.UUID, state domain.ConversationState) error {
 	c, err := m.pgConvRepo.GetByID(ctx, id)
@@ -155,9 +174,6 @@ func (m *Manager) setState(ctx context.Context, id uuid.UUID, state domain.Conve
 	}
 	if c == nil {
 		return fmt.Errorf("conversation not found")
-	}
-	if state == domain.ConvStateCompleted && c.State == domain.ConvStateAwaitingConsent {
-		state = domain.ConvStateDeclined
 	}
 	if err = Transition(c.State, state); err != nil {
 		return err
@@ -209,19 +225,34 @@ func (m *Manager) HandleIncomingSellerMessage(ctx context.Context, id uuid.UUID,
 			return "", fmt.Errorf("seller consent is required")
 		}
 		if len(c.MissingFields) == 0 {
-			c.State = domain.ConvStateCompleted
+			if c.Purpose == domain.PurposeAvailabilityCheck {
+				c.State = domain.ConvStateActive
+				c.Notes = "Availability answer recorded; awaiting owner review"
+			} else {
+				c.State = domain.ConvStateCompleted
+			}
 			break
 		}
-		if !extractAnswer(text, c.MissingFields[0], c.CollectedData) {
+		before := collectedKeys(c.CollectedData)
+		field := c.MissingFields[0]
+		if !extractAnswer(text, field, c.CollectedData) {
 			if c.QuestionsAskedCount >= c.MaxQuestions {
-				c.State = domain.ConvStateCompleted
-				c.Notes = "Question budget exhausted; unresolved fields retained"
+				if c.Purpose == domain.PurposeAvailabilityCheck {
+					c.State = domain.ConvStateActive
+					c.Notes = "Question budget exhausted; awaiting owner review"
+				} else {
+					c.State = domain.ConvStateCompleted
+					c.Notes = "Question budget exhausted; unresolved fields retained"
+				}
 				break
 			}
 			c.QuestionsAskedCount++
 			reply = "پاسخ قابل ثبت نبود. " + fallbackQuestion(c.MissingFields[0], "کالا")
 			break
 		}
+		// Only keys this reply supplied are recorded as claims. Older answers
+		// must not be attributed to a newer prompt.
+		ctx = postgres.WithClaimFields(ctx, addedKeys(before, c.CollectedData))
 		c.MissingFields = c.MissingFields[1:]
 		reply = m.nextQuestion(c)
 	default:
@@ -239,6 +270,11 @@ func (m *Manager) HandleIncomingSellerMessage(ctx context.Context, id uuid.UUID,
 }
 func (m *Manager) nextQuestion(c *domain.Conversation) string {
 	if len(c.MissingFields) == 0 || c.QuestionsAskedCount >= c.MaxQuestions {
+		if c.Purpose == domain.PurposeAvailabilityCheck {
+			c.State = domain.ConvStateActive
+			c.Notes = "Availability recorded; awaiting owner review"
+			return ""
+		}
 		c.State = domain.ConvStateCompleted
 		c.Notes = "Intake ended; unresolved fields remain visible"
 		return ""
@@ -247,6 +283,24 @@ func (m *Manager) nextQuestion(c *domain.Conversation) string {
 	c.QuestionsAskedCount++
 	return fallbackQuestion(c.MissingFields[0], "کالا")
 }
+func collectedKeys(data map[string]any) map[string]bool {
+	keys := make(map[string]bool, len(data))
+	for key := range data {
+		keys[key] = true
+	}
+	return keys
+}
+
+func addedKeys(before map[string]bool, data map[string]any) []string {
+	var keys []string
+	for key := range data {
+		if !before[key] {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
 func extractAnswer(text string, f domain.MissingField, data map[string]any) bool {
 	text = strings.TrimSpace(text)
 	if len([]rune(text)) < 2 || len([]rune(text)) > 200 {
@@ -318,6 +372,25 @@ func extractAnswer(text string, f domain.MissingField, data map[string]any) bool
 			return false
 		}
 		data["seller_tehran_area"] = text
+	case domain.FieldAvailability:
+		norm := nlp.CleanSearchKey(text)
+		switch {
+		case strings.Contains(norm, "ناموجود") || strings.Contains(norm, "نیست") ||
+			strings.Contains(norm, "unavailable") || strings.Contains(norm, "out of stock"):
+			data["availability"] = "unavailable"
+		case strings.Contains(norm, "موجود") || strings.Contains(norm, "هست") ||
+			strings.Contains(norm, "بله") || strings.Contains(norm, "available") ||
+			strings.Contains(norm, "in stock"):
+			data["availability"] = "available"
+		default:
+			return false
+		}
+		if prices := nlp.ParsePrices(text); len(prices) == 1 && prices[0].Amount > 0 &&
+			(prices[0].Currency == domain.CurrencyToman || prices[0].Currency == domain.CurrencyRial) {
+			data["price_amount"] = prices[0].Amount
+			data["price_currency"] = string(prices[0].Currency)
+			data["price_raw"] = prices[0].Raw
+		}
 	default:
 		return false
 	}
@@ -344,6 +417,8 @@ func fallbackQuestion(field domain.MissingField, name string) string {
 		return "کالا در کدام شهر است؟"
 	case domain.FieldTehranArea:
 		return "در کدام محدوده یا بازار تهران امکان تحویل دارید؟"
+	case domain.FieldAvailability:
+		return "آیا این کالا همین حالا موجود است؟ لطفاً بله یا خیر بفرمایید."
 	default:
 		return "مشخصات تکمیلی آگهی را بفرمایید."
 	}

@@ -291,6 +291,10 @@ func TestSharedSourcePopulatedUpgradePreservesOwnershipAndHistory(t *testing.T) 
 	if err := db.Pool.QueryRow(ctx, `SELECT source_id,owner_id,price_amount FROM offers WHERE id=$1`, offer).Scan(&mapped, &owner, &price); err != nil || mapped != source || owner != a || price != 100 {
 		t.Fatal("lost listing provenance/history", err)
 	}
+	paths, err := filepath.Glob("../storage/postgres/migrations/*.sql")
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("list embedded migrations: %d %v", len(paths), err)
+	}
 	var n int
 	for _, check := range []struct {
 		sql  string
@@ -303,7 +307,7 @@ func TestSharedSourcePopulatedUpgradePreservesOwnershipAndHistory(t *testing.T) 
 		{`SELECT count(*) FROM telegram_sources WHERE telegram_peer_id=-125 AND NOT is_active AND ingestion_status='paused'`, 1},
 		{`SELECT count(*) FROM watch_sources`, 2},
 		{`SELECT count(*) FROM price_observations WHERE price_amount=100`, 1},
-		{`SELECT count(*) FROM schema_migrations`, 9},
+		{`SELECT count(*) FROM schema_migrations`, len(paths)},
 	} {
 		if err := db.Pool.QueryRow(ctx, check.sql).Scan(&n); err != nil || n != check.want {
 			t.Fatalf("upgrade check %s: n=%d want=%d err=%v", check.sql, n, check.want, err)

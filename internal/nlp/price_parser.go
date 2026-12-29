@@ -3,6 +3,8 @@ package nlp
 import (
 	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/perso/perso-mind/internal/domain"
 )
@@ -23,6 +25,11 @@ var (
 
 	// Pattern 3: Full formatted digit with thousand separators: "98,000,000 تومان", "98.000.000 ت"
 	fullNumberRegex = regexp.MustCompile(`(?i)(?:قیمت\s*[:=-]?\s*)?([0-9۰-۹]{1,3}(?:[,\.،][0-9۰-۹]{3}){1,4})\s*(تومان|تومن|ت|ریال|toman|rial)?`)
+
+	// Pattern 4: Unformatted digits with an explicit currency: "98000000 تومان".
+	// Requiring a currency marker prevents phone numbers and years from being
+	// read as prices when the message does not state one.
+	plainNumberRegex = regexp.MustCompile(`(?i)(?:^|[^0-9۰-۹])([0-9۰-۹]{1,12})\s*(تومان|تومن|ت|ریال|toman|rial)`)
 
 	// Exclude indicators for false positives (avoid matching "اولترا")
 	storageRegex = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}])(?:[0-9۰-۹]+\s*(?:گیگ|gig|gb|ترابایت|tb)|ram|رم)(?:$|[^\p{L}\p{N}])`)
@@ -79,8 +86,15 @@ func ParsePrices(text string) []ParsedPrice {
 		milStr := PersianAndArabicDigitsToEnglish(normText[m[2]:m[3]])
 		hezStr := PersianAndArabicDigitsToEnglish(normText[m[4]:m[5]])
 		currStr := ""
+		end := m[1]
 		if m[6] != -1 && m[7] != -1 {
 			currStr = normText[m[6]:m[7]]
+			if currStr == "ت" && end < len(normText) {
+				next, _ := utf8.DecodeRuneInString(normText[end:])
+				if unicode.IsLetter(next) || unicode.IsDigit(next) {
+					currStr, end = "", m[6]
+				}
+			}
 		}
 
 		mil, _ := ParsePersianNumber(milStr)
@@ -92,7 +106,8 @@ func ParsePrices(text string) []ParsedPrice {
 			curr = domain.CurrencyRial
 		}
 
-		matchedSpans = append(matchedSpans, [2]int{m[0], m[1]})
+		span = normText[m[0]:end]
+		matchedSpans = append(matchedSpans, [2]int{m[0], end})
 		results = append(results, ParsedPrice{
 			Amount:       totalAmount,
 			Currency:     curr,
@@ -113,8 +128,15 @@ func ParsePrices(text string) []ParsedPrice {
 		span := normText[m[0]:m[1]]
 		numRaw := normText[m[2]:m[3]]
 		currStr := ""
+		end := m[1]
 		if m[4] != -1 && m[5] != -1 {
 			currStr = normText[m[4]:m[5]]
+			if currStr == "ت" && end < len(normText) {
+				next, _ := utf8.DecodeRuneInString(normText[end:])
+				if unicode.IsLetter(next) || unicode.IsDigit(next) {
+					currStr, end = "", m[4]
+				}
+			}
 		}
 
 		amount, err := ParsePersianNumber(numRaw)
@@ -141,7 +163,8 @@ func ParsePrices(text string) []ParsedPrice {
 			conf = 0.75
 		}
 
-		matchedSpans = append(matchedSpans, [2]int{m[0], m[1]})
+		span = normText[m[0]:end]
+		matchedSpans = append(matchedSpans, [2]int{m[0], end})
 		results = append(results, ParsedPrice{
 			Amount:       amount,
 			Currency:     curr,
@@ -163,8 +186,15 @@ func ParsePrices(text string) []ParsedPrice {
 		numStr := normText[m[2]:m[3]]
 		unitStr := normText[m[4]:m[5]]
 		currStr := ""
+		end := m[1]
 		if m[6] != -1 && m[7] != -1 {
 			currStr = normText[m[6]:m[7]]
+			if currStr == "ت" && end < len(normText) {
+				next, _ := utf8.DecodeRuneInString(normText[end:])
+				if unicode.IsLetter(next) || unicode.IsDigit(next) {
+					currStr, end = "", m[6]
+				}
+			}
 		}
 
 		amount, ok := ExtractMultipliedValue(numStr, unitStr)
@@ -182,13 +212,50 @@ func ParsePrices(text string) []ParsedPrice {
 			conf = 0.85
 		}
 
-		matchedSpans = append(matchedSpans, [2]int{m[0], m[1]})
+		span = normText[m[0]:end]
+		matchedSpans = append(matchedSpans, [2]int{m[0], end})
 		results = append(results, ParsedPrice{
 			Amount:       amount,
 			Currency:     curr,
 			Raw:          span,
 			Negotiable:   false,
 			Confidence:   conf,
+			EvidenceSpan: span,
+		})
+	}
+
+	// 4. Plain digits with an explicit currency: "98000000 تومان". Only the
+	// currency-marked form is accepted, so unlabelled identifiers stay unknown.
+	plainMatches := plainNumberRegex.FindAllStringSubmatchIndex(normText, -1)
+	for _, m := range plainMatches {
+		if isOverlapping(m[0], m[1]) {
+			continue
+		}
+		span := normText[m[0]:m[1]]
+		amount, err := ParsePersianNumber(normText[m[2]:m[3]])
+		if err != nil || amount <= 0 {
+			continue
+		}
+		// The one-letter Toman marker is a prefix of ordinary words such as
+		// "تمیز". A currency token must end the token, not start a longer word.
+		if m[1] < len(normText) {
+			next, _ := utf8.DecodeRuneInString(normText[m[1]:])
+			if unicode.IsLetter(next) || unicode.IsDigit(next) {
+				continue
+			}
+		}
+		currStr := normText[m[4]:m[5]]
+		curr := domain.CurrencyToman
+		if rialMarkerRegex.MatchString(currStr) {
+			curr = domain.CurrencyRial
+		}
+		matchedSpans = append(matchedSpans, [2]int{m[0], m[1]})
+		results = append(results, ParsedPrice{
+			Amount:       amount,
+			Currency:     curr,
+			Raw:          span,
+			Negotiable:   false,
+			Confidence:   0.90,
 			EvidenceSpan: span,
 		})
 	}

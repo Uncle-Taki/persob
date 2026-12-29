@@ -3,10 +3,11 @@ package telegram
 import (
 	"context"
 	"fmt"
-	"github.com/gotd/td/tg"
-	"github.com/perso/perso-mind/internal/domain"
 	"log/slog"
 	"time"
+
+	"github.com/gotd/td/tg"
+	"github.com/perso/perso-mind/internal/domain"
 )
 
 // syncSources bounds each scan, preserves overlap for edits and resumes only from
@@ -38,11 +39,15 @@ func (c *Collector) syncSource(ctx context.Context, s *domain.TelegramSource) er
 	c.mu.Lock()
 	client := c.tgClient
 	c.mu.Unlock()
-	if client == nil {
+	if client == nil && c.historyFn == nil {
 		return ErrResolverUnavailable
 	}
 	peer := sourceInputPeer(s)
-	scan, err := c.telegramSourceRepo.LoadHistoryScan(ctx, s.ID)
+	store := c.historyScan
+	if store == nil {
+		store = c.telegramSourceRepo
+	}
+	scan, err := store.LoadHistoryScan(ctx, s.ID)
 	if err != nil {
 		return err
 	}
@@ -91,7 +96,12 @@ func (c *Collector) syncSource(ctx context.Context, s *domain.TelegramSource) er
 				if int64(msg.ID) > newest {
 					newest = int64(msg.ID)
 				}
-				if err = c.handleTelegramMessageClass(ctx, entities, msg, msg.EditDate != 0); err != nil {
+				if c.historyMessages != nil {
+					err = c.historyMessages(ctx, entities, msg, msg.EditDate != 0)
+				} else {
+					err = c.handleTelegramMessageClass(ctx, entities, msg, msg.EditDate != 0)
+				}
+				if err != nil {
 					return err
 				}
 			}
@@ -113,6 +123,9 @@ func (c *Collector) syncSource(ctx context.Context, s *domain.TelegramSource) er
 			break
 		}
 	}
-	// The first configured scan establishes a bounded bootstrap horizon.
-	return c.telegramSourceRepo.SaveHistoryScan(ctx, s.ID, scan, offset, newest, complete || checkpoint == 0)
+	// A fresh source has no checkpoint yet. Keep the resumable offset until the
+	// scan exhausts accessible history or reaches the declared boundary.
+	// Marking completion after one page would turn that page's oldest id into a
+	// permanent horizon and silently skip the middle of the source.
+	return store.SaveHistoryScan(ctx, s.ID, scan, offset, newest, complete)
 }

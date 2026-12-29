@@ -43,24 +43,25 @@ type TelegramSource struct {
 	DeletedAt          *time.Time `json:"deleted_at,omitempty"`
 	ExternalLLMAllowed bool       `json:"external_llm_allowed"`
 
-	ID                     uuid.UUID          `json:"id"`
-	OwnerID                uuid.UUID          `json:"owner_id"`
-	TelegramPeerID         int64              `json:"telegram_peer_id"`
-	TelegramAccessHash     int64              `json:"telegram_access_hash,omitempty"`
-	Username               string             `json:"username,omitempty"`
-	Title                  string             `json:"title"`
-	SourceType             TelegramSourceType `json:"source_type"`
-	AccessType             AccessType         `json:"access_type"`
-	ExpectedType           TelegramSourceType `json:"expected_type,omitempty"`
-	DetectedType           TelegramSourceType `json:"detected_type"`
-	LinkedDiscussionPeerID *int64             `json:"linked_discussion_peer_id,omitempty"`
-	Capabilities           SourceCapabilities `json:"capabilities"`
-	IsActive               bool               `json:"is_active"`
-	IngestionStatus        IngestionStatus    `json:"ingestion_status"`
-	LastMessageID          int64              `json:"last_message_id"`
-	LastSyncedAt           *time.Time         `json:"last_synced_at,omitempty"`
-	CreatedAt              time.Time          `json:"created_at"`
-	UpdatedAt              time.Time          `json:"updated_at"`
+	ID                         uuid.UUID          `json:"id"`
+	OwnerID                    uuid.UUID          `json:"owner_id"`
+	TelegramPeerID             int64              `json:"telegram_peer_id"`
+	TelegramAccessHash         int64              `json:"telegram_access_hash,omitempty"`
+	Username                   string             `json:"username,omitempty"`
+	Title                      string             `json:"title"`
+	SourceType                 TelegramSourceType `json:"source_type"`
+	AccessType                 AccessType         `json:"access_type"`
+	ExpectedType               TelegramSourceType `json:"expected_type,omitempty"`
+	DetectedType               TelegramSourceType `json:"detected_type"`
+	LinkedDiscussionPeerID     *int64             `json:"linked_discussion_peer_id,omitempty"`
+	LinkedDiscussionAccessHash int64              `json:"-"`
+	Capabilities               SourceCapabilities `json:"capabilities"`
+	IsActive                   bool               `json:"is_active"`
+	IngestionStatus            IngestionStatus    `json:"ingestion_status"`
+	LastMessageID              int64              `json:"last_message_id"`
+	LastSyncedAt               *time.Time         `json:"last_synced_at,omitempty"`
+	CreatedAt                  time.Time          `json:"created_at"`
+	UpdatedAt                  time.Time          `json:"updated_at"`
 }
 
 type ResolveSourceRequest struct {
@@ -69,19 +70,20 @@ type ResolveSourceRequest struct {
 }
 
 type ResolveSourceResponse struct {
-	Address                string             `json:"address"`
-	PeerID                 int64              `json:"peer_id"`
-	AccessHash             int64              `json:"access_hash,omitempty"`
-	Username               string             `json:"username,omitempty"`
-	Title                  string             `json:"title"`
-	DetectedType           TelegramSourceType `json:"detected_type"`
-	AccessType             AccessType         `json:"access_type"`
-	ExpectedType           TelegramSourceType `json:"expected_type,omitempty"`
-	TypeMismatch           bool               `json:"type_mismatch"`
-	LinkedDiscussionPeerID *int64             `json:"linked_discussion_peer_id,omitempty"`
-	Capabilities           SourceCapabilities `json:"capabilities"`
-	AccountHasAccess       bool               `json:"account_has_access"`
-	CanIngest              bool               `json:"can_ingest"`
+	Address                    string             `json:"address"`
+	PeerID                     int64              `json:"peer_id"`
+	AccessHash                 int64              `json:"access_hash,omitempty"`
+	Username                   string             `json:"username,omitempty"`
+	Title                      string             `json:"title"`
+	DetectedType               TelegramSourceType `json:"detected_type"`
+	AccessType                 AccessType         `json:"access_type"`
+	ExpectedType               TelegramSourceType `json:"expected_type,omitempty"`
+	TypeMismatch               bool               `json:"type_mismatch"`
+	LinkedDiscussionPeerID     *int64             `json:"linked_discussion_peer_id,omitempty"`
+	LinkedDiscussionAccessHash int64              `json:"linked_discussion_access_hash,omitempty"`
+	Capabilities               SourceCapabilities `json:"capabilities"`
+	AccountHasAccess           bool               `json:"account_has_access"`
+	CanIngest                  bool               `json:"can_ingest"`
 }
 
 type CreateTelegramSourceRequest struct {

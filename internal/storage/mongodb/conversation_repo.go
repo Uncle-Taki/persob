@@ -12,11 +12,13 @@ import (
 )
 
 type ConversationRepo struct {
+	db   *DB
 	coll *mongo.Collection
 }
 
 func NewConversationRepo(db *DB) *ConversationRepo {
 	return &ConversationRepo{
+		db:   db,
 		coll: db.Database.Collection("conversation_messages"),
 	}
 }
@@ -24,6 +26,9 @@ func NewConversationRepo(db *DB) *ConversationRepo {
 func (r *ConversationRepo) SaveMessage(ctx context.Context, msg *domain.ConversationMessage) error {
 	if msg.SentAt.IsZero() {
 		msg.SentAt = time.Now()
+	}
+	if msg.ExpiresAt == nil {
+		msg.ExpiresAt = r.db.expiryFrom(msg.SentAt)
 	}
 	_, err := r.coll.InsertOne(ctx, msg)
 	if err != nil {

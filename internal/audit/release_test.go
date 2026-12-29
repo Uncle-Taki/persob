@@ -7,6 +7,7 @@ package audit_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -62,6 +63,10 @@ func database(t *testing.T, prepare bool) *postgres.DB {
 		t.Fatal(err)
 	}
 	cfg.ConnConfig.RuntimeParams["search_path"] = schema + ",public"
+	// Give each audit schema a distinct backend application_name so tests that
+	// terminate advisory-lock sessions only target their own connections even
+	// when another audit-tagged package runs concurrently against perso_audit.
+	cfg.ConnConfig.RuntimeParams["application_name"] = schema
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -159,6 +164,12 @@ func TestStatisticsKnownPrices(t *testing.T) {
 	for i, v := range []int64{100, 200, 300} {
 		offer(t, db, p, fmt.Sprintf("-1001_%d", i), v, domain.CurrencyToman)
 	}
+	// An independent unknown-basis listing must not enter the sample. It stays
+	// active and has a price, so only the basis check can exclude it.
+	unknown := offer(t, db, p, "-1001_unknown_basis", 9_999, domain.CurrencyToman)
+	if _, err := db.Pool.Exec(context.Background(), "UPDATE offers SET price_basis='' WHERE id=$1", unknown.ID); err != nil {
+		t.Fatal(err)
+	}
 	e := analytics.NewEngine(postgres.NewOfferRepo(db), postgres.NewProductRepo(db), postgres.NewAnalyticsRepo(db))
 	stats, err := e.CalculateProductStatistics(context.Background(), p.ID)
 	if err != nil {
@@ -180,7 +191,7 @@ func TestStatisticsKnownPrices(t *testing.T) {
 		t.Fatalf("incorrect lowest price: %v %+v", err, lowest)
 	}
 	history, err := postgres.NewAnalyticsRepo(db).GetHistoricalPrices(context.Background(), p.ID, time.Now().Add(-time.Hour))
-	if err != nil || len(history) != 3 {
+	if err != nil || len(history) != 4 {
 		t.Fatalf("incorrect historical observations: %v %+v", err, history)
 	}
 }
@@ -195,18 +206,26 @@ func TestExpiredOfferIsExcludedFromStatistics(t *testing.T) {
 	if _, err := db.Pool.Exec(context.Background(), "UPDATE offers SET expiration_date=$1 WHERE id=$2", past, expired.ID); err != nil {
 		t.Fatal(err)
 	}
+	// Unknown basis is a second, independent exclusion control.
+	unknown := offer(t, db, p, "unknown basis", 10, domain.CurrencyToman)
+	if _, err := db.Pool.Exec(context.Background(), "UPDATE offers SET price_basis='' WHERE id=$1", unknown.ID); err != nil {
+		t.Fatal(err)
+	}
 	e := analytics.NewEngine(postgres.NewOfferRepo(db), postgres.NewProductRepo(db), postgres.NewAnalyticsRepo(db))
 	stats, err := e.CalculateProductStatistics(context.Background(), p.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if stats.MinPrice != 100 || stats.SampleCount != 1 {
-		t.Fatalf("expired offer polluted buying statistics: %+v", stats)
+		t.Fatalf("expired or unknown-basis offer polluted buying statistics: %+v", stats)
 	}
 }
 
 func TestBestOfferRankingBeforePagination(t *testing.T) {
 	db := database(t, true)
+	if _, err := db.Pool.Exec(context.Background(), "UPDATE users SET role='buyer',active=true WHERE id=$1", buyerID); err != nil {
+		t.Fatal(err)
+	}
 	p := product(t, db, "iPhone")
 	best := offer(t, db, p, "-1001_best", 50, domain.CurrencyToman)
 	other := offer(t, db, p, "-1001_newest", 150, domain.CurrencyToman)
@@ -349,6 +368,9 @@ func TestMongoEditsUpdateCurrentTextWithoutDuplicates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err = db.Prepare(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { db.Database.Drop(context.Background()); db.Close(context.Background()) })
 	r := mongodb.NewMessagesRepo(db)
 	m := &domain.TelegramMessage{TelegramChatID: -1, TelegramMessageID: 1, MessageText: "original price 100", MessageDate: time.Now()}
@@ -394,6 +416,10 @@ func mongoFixture(t *testing.T) *mongodb.DB {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err = db.Prepare(context.Background(), 0); err != nil {
+		db.Close(context.Background())
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { db.Database.Drop(context.Background()); db.Close(context.Background()) })
 	return db
 }
@@ -408,6 +434,9 @@ func TestBackendFixturePipelineBySourceType(t *testing.T) {
 			mongoDB := mongoFixture(t)
 			rc := redisFixture(t)
 			p := product(t, db, "iPhone 15 Pro")
+			if _, err := db.Pool.Exec(ctx, `UPDATE users SET role='buyer',active=true WHERE id=$1`, buyerID); err != nil {
+				t.Fatal(err)
+			}
 			interest := &domain.Interest{UserID: buyerID, ProductID: p.ID, BuyEnabled: true}
 			if err := postgres.NewInterestRepo(db).Create(ctx, interest); err != nil {
 				t.Fatal(err)
@@ -553,6 +582,80 @@ func TestConcurrentFreshDatabaseMigrations(t *testing.T) {
 	}
 }
 
+func TestPrivateReplyRejectsInactiveBuyer(t *testing.T) {
+	ctx := context.Background()
+	db := database(t, true)
+	p := product(t, db, "Inactive fixture sensor")
+	o := offer(t, db, p, "-1002_1", 100, domain.CurrencyToman)
+	source := &domain.TelegramSource{
+		OwnerID: buyerID, TelegramPeerID: -1001002,
+		Title: "inactive prompt fixture", SourceType: domain.TelegramSourceTypeSupergroup,
+		DetectedType: domain.TelegramSourceTypeSupergroup, IsActive: true,
+		IngestionStatus: domain.IngestionStatusActive,
+	}
+	if err := postgres.NewTelegramSourceRepo(db).Create(ctx, source); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		query string
+		args  []any
+	}{
+		{"UPDATE users SET role='buyer', active=true WHERE id=$1", []any{buyerID}},
+		{"INSERT INTO source_assignments(source_id,buyer_id) VALUES($1,$2)", []any{source.ID, buyerID}},
+		{"UPDATE offers SET source_id=$1 WHERE id=$2", []any{source.ID, o.ID}},
+	} {
+		if _, err := db.Pool.Exec(ctx, step.query, step.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := postgres.NewInterestRepo(db).Create(ctx, &domain.Interest{
+		UserID: buyerID, ProductID: p.ID, BuyEnabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	grantContact(t, db, source.ID, buyerID)
+	repo := postgres.NewConversationRepo(db)
+	c := &domain.Conversation{ID: uuid.New(), OwnerID: &buyerID, OfferID: &o.ID,
+		ProductID: &p.ID, SellerID: o.SellerID, State: domain.ConvStateAwaitingApproval}
+	if err := repo.Create(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	c, err := repo.GetByID(ctx, c.ID)
+	if err != nil || c == nil {
+		t.Fatalf("conversation: %v", err)
+	}
+	c, err = repo.ApproveConversation(ctx, c.ID, buyerID, false, 900001, "fixture question")
+	if err != nil {
+		t.Fatalf("approve fixture: %v", err)
+	}
+	if _, err := db.Pool.Exec(ctx, "UPDATE outbound_messages SET status='sent', telegram_message_id=52, telegram_account_id=900001 WHERE conversation_id=$1", c.ID); err != nil {
+		t.Fatal(err)
+	}
+	// The buyer is deactivated after approval: neither lookup nor guarded
+	// write may apply the answer.
+	if _, err := db.Pool.Exec(ctx, "UPDATE users SET active=false WHERE id=$1", buyerID); err != nil {
+		t.Fatal(err)
+	}
+	got, err := repo.FindBySentPrompt(ctx, 900001, o.SellerID, 52)
+	if err != nil || got != nil {
+		t.Fatalf("inactive buyer lookup = %+v, %v; want nil", got, err)
+	}
+	if err := repo.SaveProgress(postgres.WithPromptReply(ctx, 900001, o.SellerID, 53, 52, "inactive answer"), c, ""); !errors.Is(err, postgres.ErrPromptReplyUnmatched) {
+		t.Fatalf("inactive buyer write = %v, want ErrPromptReplyUnmatched", err)
+	}
+	var receipts int
+	if err := db.Pool.QueryRow(ctx, "SELECT COUNT(*) FROM inbound_receipts WHERE conversation_id=$1", c.ID).Scan(&receipts); err != nil {
+		t.Fatal(err)
+	}
+	if receipts != 0 {
+		t.Fatalf("inactive buyer reply persisted %d receipts", receipts)
+	}
+	current, err := repo.GetByID(ctx, c.ID)
+	if err != nil || current == nil || current.State != domain.ConvStateAwaitingConsent {
+		t.Fatalf("inactive buyer changed conversation: %+v, %v", current, err)
+	}
+}
+
 func TestPrivateReplyRequiresCurrentSentPrompt(t *testing.T) {
 	ctx := context.Background()
 	db := database(t, true)
@@ -571,7 +674,7 @@ func TestPrivateReplyRequiresCurrentSentPrompt(t *testing.T) {
 		query string
 		args  []any
 	}{
-		{"UPDATE users SET role='buyer' WHERE id=$1", []any{buyerID}},
+		{"UPDATE users SET role='buyer', active=true WHERE id=$1", []any{buyerID}},
 		{"INSERT INTO source_assignments(source_id,buyer_id) VALUES($1,$2)", []any{source.ID, buyerID}},
 		{"UPDATE offers SET source_id=$1 WHERE id=$2", []any{source.ID, o.ID}},
 	}
@@ -585,44 +688,167 @@ func TestPrivateReplyRequiresCurrentSentPrompt(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	grantContact(t, db, source.ID, buyerID)
 	repo := postgres.NewConversationRepo(db)
 	c := &domain.Conversation{ID: uuid.New(), OwnerID: &buyerID, OfferID: &o.ID,
 		ProductID: &p.ID, SellerID: o.SellerID, State: domain.ConvStateAwaitingApproval}
 	if err := repo.Create(ctx, c); err != nil {
 		t.Fatal(err)
 	}
-	c, err := repo.GetByID(ctx, c.ID)
-	if err != nil || c == nil {
-		t.Fatalf("conversation: %v", err)
-	}
-	now := time.Now()
-	c.ApprovedAt = &now
-	c.State = domain.ConvStateAwaitingConsent
-	if err := repo.SaveProgress(ctx, c, "fixture question"); err != nil {
-		t.Fatal(err)
+	c, err := repo.ApproveConversation(ctx, c.ID, buyerID, false, 900002, "fixture question")
+	if err != nil {
+		t.Fatalf("approve fixture: %v", err)
 	}
 	lookup := func(want bool) {
 		t.Helper()
-		got, err := repo.FindBySentPrompt(ctx, o.SellerID, 42)
+		got, err := repo.FindBySentPrompt(ctx, 900002, o.SellerID, 42)
 		if err != nil || (got != nil) != want || (got != nil && got.ID != c.ID) {
 			t.Fatalf("lookup want %v, got %+v, %v", want, got, err)
 		}
 	}
 	lookup(false)
-	if _, err := db.Pool.Exec(ctx, "UPDATE outbound_messages SET status='sent', telegram_message_id=42 WHERE conversation_id=$1", c.ID); err != nil {
+	if _, err := db.Pool.Exec(ctx, "UPDATE outbound_messages SET status='sent', telegram_message_id=42, telegram_account_id=900002 WHERE conversation_id=$1", c.ID); err != nil {
 		t.Fatal(err)
 	}
 	lookup(true)
+	// The guarded write path must accept the same prompt that lookup resolves,
+	// and must persist the private answer to this conversation only.
+	if err := repo.SaveProgress(postgres.WithPromptReply(ctx, 900002, o.SellerID, 43, 42, "fixture answer"), c, ""); err != nil {
+		t.Fatalf("guarded reply: %v", err)
+	}
+	var receipts int
+	if err := db.Pool.QueryRow(ctx, "SELECT COUNT(*) FROM inbound_receipts WHERE conversation_id=$1 AND message_id=43", c.ID).Scan(&receipts); err != nil {
+		t.Fatal(err)
+	}
+	if receipts != 1 {
+		t.Fatalf("guarded reply persisted %d receipts, want 1", receipts)
+	}
+	// A replay after the prompt has been answered is quarantined, not applied.
+	if err := repo.SaveProgress(postgres.WithPromptReply(ctx, 900002, o.SellerID, 44, 42, "replayed answer"), c, ""); !errors.Is(err, postgres.ErrPromptReplyUnmatched) {
+		t.Fatalf("replayed reply = %v, want ErrPromptReplyUnmatched", err)
+	}
+	if err := db.Pool.QueryRow(ctx, "SELECT COUNT(*) FROM inbound_receipts WHERE conversation_id=$1", c.ID).Scan(&receipts); err != nil {
+		t.Fatal(err)
+	}
+	if receipts != 1 {
+		t.Fatalf("replay persisted an extra receipt: %d", receipts)
+	}
 	if _, err := db.Pool.Exec(ctx, "DELETE FROM source_assignments WHERE source_id=$1", source.ID); err != nil {
 		t.Fatal(err)
 	}
 	lookup(false)
 	c.State = domain.ConvStateActive
-	if err := repo.SaveProgress(postgres.WithPromptReply(ctx, o.SellerID, 43, 42, "fixture answer"), c, ""); err != nil {
-		t.Fatal(err)
+	if err := repo.SaveProgress(postgres.WithPromptReply(ctx, 900002, o.SellerID, 45, 42, "revoked answer"), c, ""); !errors.Is(err, postgres.ErrPromptReplyUnmatched) {
+		t.Fatalf("revoked reply = %v, want ErrPromptReplyUnmatched", err)
 	}
 	current, err := repo.GetByID(ctx, c.ID)
 	if err != nil || current == nil || current.State != domain.ConvStateAwaitingConsent {
 		t.Fatalf("revoked reply changed conversation: %+v, %v", current, err)
+	}
+}
+
+func TestPrivateRepliesBindTwoBuyersByAuthenticatedAccountAndPrompt(t *testing.T) {
+	ctx := context.Background()
+	db := database(t, true)
+	p := product(t, db, "Two buyer sensor")
+	oA := offer(t, db, p, "-1009_1", 100, domain.CurrencyToman)
+	oB := offer(t, db, p, "-1009_2", 120, domain.CurrencyToman)
+	second := uuid.New()
+	if _, err := db.Pool.Exec(ctx, "INSERT INTO users(id,username,role,active) VALUES($1,'second-buyer','buyer',true)", second); err != nil {
+		t.Fatal(err)
+	}
+	source := &domain.TelegramSource{
+		OwnerID: buyerID, TelegramPeerID: -1001009,
+		Title: "two buyer fixture", SourceType: domain.TelegramSourceTypeSupergroup,
+		DetectedType: domain.TelegramSourceTypeSupergroup, IsActive: true,
+		IngestionStatus: domain.IngestionStatusActive,
+	}
+	if err := postgres.NewTelegramSourceRepo(db).Create(ctx, source); err != nil {
+		t.Fatal(err)
+	}
+	steps := []struct {
+		query string
+		args  []any
+	}{
+		{"UPDATE users SET role='buyer', active=true WHERE id=$1", []any{buyerID}},
+		{"INSERT INTO source_assignments(source_id,buyer_id) VALUES($1,$2)", []any{source.ID, buyerID}},
+		{"INSERT INTO source_assignments(source_id,buyer_id) VALUES($1,$2)", []any{source.ID, second}},
+		{"UPDATE offers SET source_id=$1,seller_id=123 WHERE id=$2", []any{source.ID, oA.ID}},
+		{"UPDATE offers SET source_id=$1,seller_id=456 WHERE id=$2", []any{source.ID, oB.ID}},
+	}
+	for _, step := range steps {
+		if _, err := db.Pool.Exec(ctx, step.query, step.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	interests := postgres.NewInterestRepo(db)
+	if err := interests.Create(ctx, &domain.Interest{UserID: buyerID, ProductID: p.ID, BuyEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := interests.Create(ctx, &domain.Interest{UserID: second, ProductID: p.ID, BuyEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	grantContact(t, db, source.ID, buyerID)
+	grantContact(t, db, source.ID, second)
+	repo := postgres.NewConversationRepo(db)
+	makeConversation := func(owner uuid.UUID, offerID uuid.UUID, seller int64, promptID int64) *domain.Conversation {
+		t.Helper()
+		c := &domain.Conversation{ID: uuid.New(), OwnerID: &owner, OfferID: &offerID, ProductID: &p.ID, SellerID: seller, State: domain.ConvStateAwaitingApproval}
+		if err := repo.Create(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+		approved, err := repo.ApproveConversation(ctx, c.ID, owner, false, 9100, "synthetic prompt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Pool.Exec(ctx, "UPDATE outbound_messages SET status='sent',telegram_message_id=$1,telegram_account_id=9100 WHERE conversation_id=$2", promptID, approved.ID); err != nil {
+			t.Fatal(err)
+		}
+		return approved
+	}
+	cA := makeConversation(buyerID, oA.ID, 123, 101)
+	cB := makeConversation(second, oB.ID, 456, 102)
+
+	if got, err := repo.FindBySentPrompt(ctx, 9100, 123, 101); err != nil || got == nil || got.ID != cA.ID {
+		t.Fatalf("buyer A prompt lookup = %+v, %v", got, err)
+	}
+	if got, err := repo.FindBySentPrompt(ctx, 9100, 456, 102); err != nil || got == nil || got.ID != cB.ID {
+		t.Fatalf("buyer B prompt lookup = %+v, %v", got, err)
+	}
+	if got, err := repo.FindBySentPrompt(ctx, 9100, 123, 999); err != nil || got != nil {
+		t.Fatalf("unknown prompt lookup = %+v, %v; want nil", got, err)
+	}
+	if got, err := repo.FindBySentPrompt(ctx, 9101, 123, 101); err != nil || got != nil {
+		t.Fatalf("other account lookup = %+v, %v; want nil", got, err)
+	}
+	// A reply to buyer B's prompt cannot be applied to buyer A's thread.
+	if err := repo.SaveProgress(postgres.WithPromptReply(ctx, 9100, 123, 201, 102, "misrouted"), cA, ""); !errors.Is(err, postgres.ErrPromptReplyUnmatched) {
+		t.Fatalf("cross-thread reply = %v, want ErrPromptReplyUnmatched", err)
+	}
+	// Reversed delivery order: B answers first, then A. Each receipt lands once
+	// in its own thread and the other conversation is untouched.
+	if err := repo.SaveProgress(postgres.WithPromptReply(ctx, 9100, 456, 202, 102, "answer B"), cB, ""); err != nil {
+		t.Fatalf("buyer B reply: %v", err)
+	}
+	if err := repo.SaveProgress(postgres.WithPromptReply(ctx, 9100, 123, 201, 101, "answer A"), cA, ""); err != nil {
+		t.Fatalf("buyer A reply: %v", err)
+	}
+	for _, tc := range []struct {
+		conversation uuid.UUID
+		message      int64
+	}{
+		{cA.ID, 201}, {cB.ID, 202},
+	} {
+		var count int
+		if err := db.Pool.QueryRow(ctx, "SELECT COUNT(*) FROM inbound_receipts WHERE conversation_id=$1 AND message_id=$2 AND telegram_account_id=9100", tc.conversation, tc.message).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("receipt for %s/%d count=%d err=%v", tc.conversation, tc.message, count, err)
+		}
+	}
+	var cross int
+	if err := db.Pool.QueryRow(ctx, "SELECT COUNT(*) FROM inbound_receipts WHERE conversation_id=$1 AND message_id=202", cA.ID).Scan(&cross); err != nil || cross != 0 {
+		t.Fatalf("buyer A received buyer B's answer: %d, %v", cross, err)
+	}
+	if err := repo.SaveProgress(postgres.WithPromptReply(ctx, 9100, 456, 203, 102, "replayed B"), cB, ""); !errors.Is(err, postgres.ErrPromptReplyUnmatched) {
+		t.Fatalf("replayed B reply = %v, want ErrPromptReplyUnmatched", err)
 	}
 }

@@ -60,6 +60,25 @@ func TestCovSellerProfileUpsertInsertAndUpdate(t *testing.T) {
 	}
 }
 
+func TestSellerProfileGetByIDNullableTextColumns(t *testing.T) {
+	db := covDB(t, true)
+	ctx := context.Background()
+	// Migration 002 leaves seller text columns nullable; production rows may
+	// contain NULL. GetByID must scan them as empty strings instead of failing.
+	if _, err := db.Pool.Exec(ctx, `INSERT INTO seller_profiles
+		(seller_id, username, display_name, city, tehran_area)
+		VALUES (9101, NULL, NULL, NULL, NULL)`); err != nil {
+		t.Fatalf("insert nullable seller profile: %v", err)
+	}
+	got, err := postgres.NewSellerProfileRepo(db).GetByID(ctx, 9101)
+	if err != nil {
+		t.Fatalf("GetByID nullable columns: %v", err)
+	}
+	if got.Username != "" || got.DisplayName != "" || got.City != "" || got.TehranArea != "" {
+		t.Fatalf("expected empty nullable text columns, got %+v", got)
+	}
+}
+
 func TestCovSellerProfileGetByIDNotFound(t *testing.T) {
 	db := covDB(t, true)
 	_, err := postgres.NewSellerProfileRepo(db).GetByID(context.Background(), 424242)

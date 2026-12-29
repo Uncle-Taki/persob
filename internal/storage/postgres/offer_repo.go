@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -33,46 +34,11 @@ type OfferFilter struct {
 	Unbounded bool
 }
 
-// Create commits a listing and its price history together. Replayed events cannot
-// duplicate history, and older message revisions cannot overwrite newer ones.
+// Create commits one listing item and its price history together. Replayed
+// events cannot duplicate history, older revisions cannot overwrite newer ones,
+// and a changed revision invalidates every match and approval derived from the
+// previous bytes in the same transaction.
 func (r *OfferRepo) Create(ctx context.Context, o *domain.Offer) error {
-	o.WorkspaceID = domain.WorkspaceID
-	if o.ID == uuid.Nil {
-		o.ID = uuid.New()
-	}
-	if o.PriceCurrency == "" {
-		o.PriceCurrency = domain.CurrencyToman
-	}
-	if o.ListingStatus == "" {
-		o.ListingStatus = domain.ListingStatusActive
-	}
-	if o.Condition == "" {
-		o.Condition = domain.ConditionUnknown
-	}
-	if o.Quantity <= 0 {
-		o.Quantity = 1
-	}
-	if o.SourceRevisionAt.IsZero() {
-		o.SourceRevisionAt = time.Unix(0, 0).UTC()
-	}
-	if o.SourceItemKey == "" {
-		if o.ProductID != nil {
-			o.SourceItemKey = o.ProductID.String()
-		} else {
-			o.SourceItemKey = "legacy:" + strings.ToLower(o.Brand+":"+o.Model)
-		}
-	}
-	if o.PriceAmount != nil && *o.PriceAmount < 0 {
-		return fmt.Errorf("negative offer price")
-	}
-	if o.PriceBasis == "" {
-		o.PriceBasis = "unknown"
-	}
-	if o.PriceCurrency != domain.CurrencyToman && o.PriceCurrency != domain.CurrencyRial {
-		return fmt.Errorf("unsupported currency")
-	}
-	canonical, _ := json.Marshal([]any{o.ProductID, o.SellerID, o.Brand, o.Manufacturer, o.Model, o.Condition, o.Quantity, o.PriceAmount, o.PriceCurrency, o.Branded, o.BrandedKnown, o.SellerCity, o.SellerArea, o.ListingStatus, o.ExpirationDate, o.ListingExpiresAt, o.PriceBasis, o.PackSize})
-	o.ContentHash = fmt.Sprintf("%x", sha256.Sum256(canonical))
 	tx, err := r.db.Pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -81,40 +47,9 @@ func (r *OfferRepo) Create(ctx context.Context, o *domain.Offer) error {
 	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1,0))", o.SourceMessageID); err != nil {
 		return err
 	}
-	var oldHash string
-	var oldRev time.Time
-	err = tx.QueryRow(ctx, `SELECT id,content_hash,source_revision_at FROM offers WHERE source_message_id=$1 AND source_item_key=$2 FOR UPDATE`, o.SourceMessageID, o.SourceItemKey).Scan(&o.ID, &oldHash, &oldRev)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	if _, err = upsertOfferTx(ctx, tx, o); err != nil {
 		return err
 	}
-	if err == nil && oldRev.After(o.SourceRevisionAt) {
-		o.Applied = false
-		return tx.Commit(ctx)
-	}
-	query := `INSERT INTO offers(id,product_id,source_message_id,source_item_key,source_revision_at,source_published_at,content_hash,owner_id,seller_id,brand,manufacturer,model,condition,quantity,price_amount,price_currency,price_raw,price_confidence,branded,branded_known,expiration_date,listing_expires_at,warranty_until,seller_city,seller_area,seller_location_text,listing_status,extraction_confidence,warranty_known,variant_match,workspace_id,source_id,price_basis,pack_size)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34)
- ON CONFLICT(source_message_id,source_item_key) DO UPDATE SET source_id=COALESCE(EXCLUDED.source_id,offers.source_id),product_id=EXCLUDED.product_id,source_revision_at=EXCLUDED.source_revision_at,source_published_at=EXCLUDED.source_published_at,content_hash=EXCLUDED.content_hash,owner_id=COALESCE(offers.owner_id,EXCLUDED.owner_id),seller_id=EXCLUDED.seller_id,brand=EXCLUDED.brand,manufacturer=CASE WHEN offers.intake_updated_at IS NOT NULL AND EXCLUDED.source_revision_at<=offers.intake_updated_at THEN offers.manufacturer ELSE EXCLUDED.manufacturer END,model=EXCLUDED.model,condition=CASE WHEN offers.intake_updated_at IS NOT NULL AND EXCLUDED.source_revision_at<=offers.intake_updated_at THEN offers.condition ELSE EXCLUDED.condition END,quantity=EXCLUDED.quantity,price_amount=CASE WHEN offers.intake_updated_at IS NOT NULL AND EXCLUDED.source_revision_at<=offers.intake_updated_at THEN offers.price_amount ELSE EXCLUDED.price_amount END,price_currency=CASE WHEN offers.intake_updated_at IS NOT NULL AND EXCLUDED.source_revision_at<=offers.intake_updated_at THEN offers.price_currency ELSE EXCLUDED.price_currency END,price_raw=EXCLUDED.price_raw,price_confidence=EXCLUDED.price_confidence,branded=CASE WHEN offers.intake_updated_at IS NOT NULL AND EXCLUDED.source_revision_at<=offers.intake_updated_at THEN offers.branded ELSE EXCLUDED.branded END,branded_known=CASE WHEN offers.intake_updated_at IS NOT NULL AND EXCLUDED.source_revision_at<=offers.intake_updated_at THEN offers.branded_known ELSE EXCLUDED.branded_known END,expiration_date=CASE WHEN offers.intake_updated_at IS NOT NULL AND EXCLUDED.source_revision_at<=offers.intake_updated_at THEN offers.expiration_date ELSE EXCLUDED.expiration_date END,listing_expires_at=EXCLUDED.listing_expires_at,warranty_known=CASE WHEN offers.intake_updated_at IS NOT NULL AND EXCLUDED.source_revision_at<=offers.intake_updated_at THEN offers.warranty_known ELSE EXCLUDED.warranty_known END,warranty_until=CASE WHEN offers.intake_updated_at IS NOT NULL AND EXCLUDED.source_revision_at<=offers.intake_updated_at THEN offers.warranty_until ELSE EXCLUDED.warranty_until END,seller_city=CASE WHEN offers.intake_updated_at IS NOT NULL AND EXCLUDED.source_revision_at<=offers.intake_updated_at THEN offers.seller_city ELSE EXCLUDED.seller_city END,seller_area=CASE WHEN offers.intake_updated_at IS NOT NULL AND EXCLUDED.source_revision_at<=offers.intake_updated_at THEN offers.seller_area ELSE EXCLUDED.seller_area END,seller_location_text=EXCLUDED.seller_location_text,listing_status=EXCLUDED.listing_status,variant_match=EXCLUDED.variant_match,extraction_confidence=EXCLUDED.extraction_confidence,price_basis=EXCLUDED.price_basis,pack_size=EXCLUDED.pack_size,intake_updated_at=CASE WHEN EXCLUDED.source_revision_at<=offers.intake_updated_at THEN offers.intake_updated_at ELSE NULL END,updated_at=NOW()
- RETURNING id,created_at,updated_at,price_amount,price_currency,seller_city,seller_area,price_basis,pack_size`
-	err = tx.QueryRow(ctx, query, o.ID, o.ProductID, o.SourceMessageID, o.SourceItemKey, o.SourceRevisionAt, o.SourcePublishedAt, o.ContentHash, o.OwnerID, o.SellerID, o.Brand, o.Manufacturer, o.Model, o.Condition, o.Quantity, o.PriceAmount, o.PriceCurrency, o.PriceRaw, o.PriceConfidence, o.Branded, o.BrandedKnown, o.ExpirationDate, o.ListingExpiresAt, o.WarrantyUntil, o.SellerCity, o.SellerArea, o.SellerLocationText, o.ListingStatus, o.ExtractionConfidence, o.WarrantyKnown, o.VariantMatch, o.WorkspaceID, o.SourceID, o.PriceBasis, o.PackSize).Scan(&o.ID, &o.CreatedAt, &o.UpdatedAt, &o.PriceAmount, &o.PriceCurrency, &o.SellerCity, &o.SellerArea, &o.PriceBasis, &o.PackSize)
-	if err != nil {
-		return fmt.Errorf("upsert offer: %w", err)
-	}
-	if oldHash != o.ContentHash && o.PriceAmount != nil && *o.PriceAmount > 0 && o.ProductID != nil {
-		// A source revision is a stable event identity; direct repository calls use the content hash.
-		revision := o.ContentHash
-		if !o.SourceRevisionAt.Equal(time.Unix(0, 0)) {
-			revision = fmt.Sprintf("%d:%s", o.SourceRevisionAt.UnixNano(), o.ContentHash)
-		}
-		observed := o.SourceRevisionAt
-		if observed.Equal(time.Unix(0, 0)) {
-			observed = time.Now().UTC()
-		}
-		_, err = tx.Exec(ctx, `INSERT INTO price_observations(id,product_id,offer_id,price_amount,price_currency,observed_at,revision_hash) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(offer_id,revision_hash) WHERE revision_hash IS NOT NULL DO NOTHING`, uuid.New(), o.ProductID, o.ID, *o.PriceAmount, o.PriceCurrency, observed, revision)
-		if err != nil {
-			return fmt.Errorf("record observation: %w", err)
-		}
-	}
-	o.Applied = true
 	return tx.Commit(ctx)
 }
 
@@ -167,7 +102,11 @@ func (r *OfferRepo) List(ctx context.Context, f OfferFilter) ([]domain.Offer, in
 		add("o.owner_id=$%d", *f.OwnerID)
 	}
 	if f.AssignedUserID != nil {
-		add("EXISTS (SELECT 1 FROM source_assignments sa WHERE sa.workspace_id=o.workspace_id AND sa.source_id=o.source_id AND sa.buyer_id=$%d)", *f.AssignedUserID)
+		// Buyer reads follow the same live grant as conversation access: the
+		// account must still be an active buyer and the source must still be
+		// active and ingested. Administrators use WorkspaceID and keep archive
+		// visibility.
+		add("EXISTS (SELECT 1 FROM source_assignments sa JOIN users u ON u.id=sa.buyer_id AND u.active AND u.role='buyer' JOIN telegram_sources ts ON ts.workspace_id=o.workspace_id AND ts.id=o.source_id AND ts.is_active AND ts.deleted_at IS NULL AND ts.ingestion_status='active' WHERE sa.workspace_id=o.workspace_id AND sa.source_id=o.source_id AND sa.buyer_id=$%d)", *f.AssignedUserID)
 	}
 	if f.Brand != "" {
 		add("o.brand ILIKE $%d", "%"+f.Brand+"%")
@@ -246,7 +185,7 @@ func (r *OfferRepo) List(ctx context.Context, f OfferFilter) ([]domain.Offer, in
 // revoked assignment cannot retain detail access through a direct ID.
 func (r *OfferRepo) GetByIDForUser(ctx context.Context, id, userID uuid.UUID) (*domain.Offer, error) {
 	var raw []byte
-	err := r.db.Pool.QueryRow(ctx, offerJSON+`WHERE o.id=$1 AND EXISTS (SELECT 1 FROM source_assignments sa WHERE sa.workspace_id=o.workspace_id AND sa.source_id=o.source_id AND sa.buyer_id=$2)`, id, userID).Scan(&raw)
+	err := r.db.Pool.QueryRow(ctx, offerJSON+`WHERE o.id=$1 AND EXISTS (SELECT 1 FROM source_assignments sa JOIN users u ON u.id=sa.buyer_id AND u.active AND u.role='buyer' JOIN telegram_sources ts ON ts.workspace_id=o.workspace_id AND ts.id=o.source_id AND ts.is_active AND ts.deleted_at IS NULL AND ts.ingestion_status='active' WHERE sa.workspace_id=o.workspace_id AND sa.source_id=o.source_id AND sa.buyer_id=$2)`, id, userID).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -273,7 +212,151 @@ func (r *OfferRepo) CountTotalActive(ctx context.Context) (int64, error) {
 	err := r.db.Pool.QueryRow(ctx, "SELECT COUNT(*) FROM offers o WHERE "+eligibleOffer).Scan(&n)
 	return n, err
 }
+
+// RetireMissing withdraws items absent from the current item set and
+// invalidates every match, draft and queued private effect derived from them.
+// A same-second revision with a different item set is ambiguous, so it is
+// withdrawn and routed to review rather than applied by arrival order.
 func (r *OfferRepo) RetireMissing(ctx context.Context, source string, revision time.Time, keys []string) error {
-	_, err := r.db.Pool.Exec(ctx, `UPDATE offers SET listing_status='expired',source_revision_at=$2,updated_at=NOW() WHERE source_message_id=$1 AND source_revision_at<=$2 AND NOT(source_item_key=ANY($3::text[]))`, source, revision, keys)
-	return err
+	return r.RetireMissingReason(ctx, source, revision, keys, "listing_item_withdrawn")
+}
+
+func (r *OfferRepo) RetireMissingReason(ctx context.Context, source string, revision time.Time, keys []string, reason string) error {
+	if source == "" {
+		return fmt.Errorf("source message is required")
+	}
+	if revision.IsZero() {
+		revision = time.Unix(0, 0).UTC()
+	}
+	digest := retirementDigest(reason, revision, keys)
+	tx, err := r.db.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1,0))", source); err != nil {
+		return err
+	}
+	var currentRevision time.Time
+	var currentDigest, currentStatus string
+	err = tx.QueryRow(ctx, `SELECT revision_at,content_digest,status FROM source_message_revisions WHERE source_message_id=$1 FOR UPDATE`, source).
+		Scan(&currentRevision, &currentDigest, &currentStatus)
+	found := err == nil
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if found && currentRevision.After(revision) {
+		return tx.Commit(ctx)
+	}
+	if found && currentRevision.Equal(revision) {
+		if currentDigest == digest && currentStatus == "applied" {
+			return tx.Commit(ctx)
+		}
+		if err = markMessageReviewTx(ctx, tx, source, "ambiguous_same_second_revision"); err != nil {
+			return err
+		}
+		return commitMessageRevision(ctx, tx, source, revision, digest, "review", "ambiguous_same_second_revision")
+	}
+	// Legacy rows may predate the SQL watermark. An item stamped at the same
+	// second as this empty or reduced revision cannot be proven absent.
+	var sameSecond bool
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM offers WHERE source_message_id=$1 AND source_revision_at=$2 AND NOT(source_item_key=ANY($3::text[])))`, source, revision, keys).Scan(&sameSecond); err != nil {
+		return err
+	}
+	if sameSecond {
+		if err = markMessageReviewTx(ctx, tx, source, "ambiguous_same_second_revision"); err != nil {
+			return err
+		}
+		return commitMessageRevision(ctx, tx, source, revision, digest, "review", "ambiguous_same_second_revision")
+	}
+	rows, err := tx.Query(ctx, `UPDATE offers SET listing_status='expired',source_revision_at=$2,updated_at=NOW()
+		WHERE source_message_id=$1 AND source_revision_at<$2 AND NOT(source_item_key=ANY($3::text[]))
+		  AND listing_status<>'expired' RETURNING id`, source, revision, keys)
+	if err != nil {
+		return err
+	}
+	var retired []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err = rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		retired = append(retired, id)
+	}
+	rows.Close()
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	if err = invalidateDerivativesTx(ctx, tx, retired, reason); err != nil {
+		return err
+	}
+	return commitMessageRevision(ctx, tx, source, revision, digest, "applied", "")
+}
+
+// RetireExpired withdraws listings whose own validity elapsed and invalidates
+// their derived matches and drafts. It is idempotent and bounded so a large
+// backlog cannot hold a maintenance transaction open indefinitely.
+func (r *OfferRepo) RetireExpired(ctx context.Context) (int64, error) {
+	tx, err := r.db.Pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	rows, err := tx.Query(ctx, `SELECT id FROM offers
+		WHERE listing_status='active'
+		  AND ((expiration_date IS NOT NULL AND expiration_date<=NOW())
+		    OR (listing_expires_at IS NOT NULL AND listing_expires_at<=NOW()))
+		ORDER BY id LIMIT 500 FOR UPDATE`)
+	if err != nil {
+		return 0, err
+	}
+	var ids []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err = rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err = rows.Err(); err != nil {
+		return 0, err
+	}
+	if len(ids) > 0 {
+		if _, err = tx.Exec(ctx, `UPDATE offers SET listing_status='expired',updated_at=NOW() WHERE id=ANY($1::uuid[])`, ids); err != nil {
+			return 0, err
+		}
+		if err = invalidateDerivativesTx(ctx, tx, ids, "listing_expired"); err != nil {
+			return 0, err
+		}
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return int64(len(ids)), nil
+}
+
+func retirementDigest(reason string, revision time.Time, keys []string) string {
+	sorted := append([]string(nil), keys...)
+	sort.Strings(sorted)
+	body, _ := json.Marshal([]any{"retire", reason, revision.UTC().UnixNano(), sorted})
+	return fmt.Sprintf("%x", sha256.Sum256(body))
+}
+
+func commitMessageRevision(ctx context.Context, tx pgx.Tx, source string, revision time.Time, digest, status, reason string) error {
+	return commitMessageRevisionWithRawKey(ctx, tx, source, revision, digest, "", status, reason)
+}
+
+func commitMessageRevisionWithRawKey(ctx context.Context, tx pgx.Tx, source string, revision time.Time, digest, rawRevisionKey, status, reason string) error {
+	_, err := tx.Exec(ctx, `INSERT INTO source_message_revisions(source_message_id,workspace_id,revision_at,content_digest,raw_revision_key,status,review_reason,committed_at)
+		VALUES($1,$2,$3,$4,$5,$6,$7,NOW())
+		ON CONFLICT(source_message_id) DO UPDATE SET revision_at=EXCLUDED.revision_at,content_digest=EXCLUDED.content_digest,
+		  raw_revision_key=EXCLUDED.raw_revision_key,status=EXCLUDED.status,review_reason=EXCLUDED.review_reason,committed_at=NOW(),updated_at=NOW()`,
+		source, domain.WorkspaceID, revision, digest, rawRevisionKey, status, reason)
+	if err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }

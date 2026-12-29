@@ -131,6 +131,37 @@ func TestCrawlTraversesBeyondAutomaticLimitAndKeepsDateBoundaries(t *testing.T) 
 	}
 }
 
+func TestCrawlDoesNotCommitPageWhenMidPageIngestFails(t *testing.T) {
+	r, jobs := crawlTestRunner()
+	date := jobs.job.EndAt
+	r.fetch = func(context.Context, *domain.TelegramSource, int) (crawlHistoryPage, error) {
+		return crawlHistoryPage{messages: []tg.MessageClass{
+			&tg.Message{ID: 2, Date: int(date.Unix())},
+			&tg.Message{ID: 1, Date: int(date.Unix())},
+		}}, nil
+	}
+	calls := 0
+	r.ingest = func(context.Context, *domain.TelegramSource, tg.Entities, *tg.Message) (domain.IngestOutcome, error) {
+		calls++
+		if calls == 2 {
+			return "", errors.New("transient provenance lookup")
+		}
+		return domain.IngestInserted, nil
+	}
+	if err := r.runOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if jobs.commits != 0 {
+		t.Fatalf("page committed after a mid-page failure: %d", jobs.commits)
+	}
+	if jobs.job.OffsetID != 0 || jobs.job.Status != "waiting" {
+		t.Fatalf("cursor advanced after a mid-page failure: offset=%d status=%s", jobs.job.OffsetID, jobs.job.Status)
+	}
+	if calls != 2 {
+		t.Fatalf("ingest calls = %d, want 2", calls)
+	}
+}
+
 func TestCrawlFiltersOldMessagesButProcessesEntireBoundaryPage(t *testing.T) {
 	r, jobs := crawlTestRunner()
 	date := jobs.job.StartAt
@@ -275,10 +306,91 @@ func TestCrawlNonAdvancingPageFailsAndCancelledContextKeepsLease(t *testing.T) {
 	}
 }
 
+func TestCrawlTypedOutcomesAndAdapterFailurePreserveCheckpoint(t *testing.T) {
+	r, jobs := crawlTestRunner()
+	outcomes := map[int]domain.IngestOutcome{
+		5: domain.IngestInserted,
+		4: domain.IngestUpdated,
+		3: domain.IngestUnchanged,
+		2: domain.IngestStale,
+	}
+	r.fetch = func(context.Context, *domain.TelegramSource, int) (crawlHistoryPage, error) {
+		return crawlHistoryPage{messages: []tg.MessageClass{
+			&tg.Message{ID: 5, Date: int(jobs.job.EndAt.Unix())},
+			&tg.Message{ID: 4, Date: int(jobs.job.EndAt.Unix())},
+			&tg.Message{ID: 3, Date: int(jobs.job.EndAt.Unix())},
+			&tg.Message{ID: 2, Date: int(jobs.job.EndAt.Unix())},
+		}}, nil
+	}
+	r.ingest = func(_ context.Context, _ *domain.TelegramSource, _ tg.Entities, m *tg.Message) (domain.IngestOutcome, error) {
+		return outcomes[m.ID], nil
+	}
+	if err := r.runOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Unchanged and stale deliveries are intentional skips, not failures and
+	// not inserted/updated counts.
+	if jobs.job.Status != "queued" || jobs.job.OffsetID != 2 || jobs.progress.NewCount != 1 || jobs.progress.UpdatedCount != 1 || jobs.progress.SkippedCount != 2 {
+		t.Fatalf("typed outcomes: job=%+v progress=%+v", jobs.job, jobs.progress)
+	}
+	// A registry/adapter/persistence failure after the first row must leave the
+	// committed page boundary untouched.
+	r.fetch = func(context.Context, *domain.TelegramSource, int) (crawlHistoryPage, error) {
+		return crawlHistoryPage{messages: []tg.MessageClass{
+			&tg.Message{ID: 1, Date: int(jobs.job.EndAt.Unix())},
+			&tg.Message{ID: 0, Date: int(jobs.job.EndAt.Unix())},
+		}}, nil
+	}
+	calls := 0
+	r.ingest = func(context.Context, *domain.TelegramSource, tg.Entities, *tg.Message) (domain.IngestOutcome, error) {
+		calls++
+		return "", errors.New("adapter failed after partial page")
+	}
+	if err := r.runOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || jobs.job.Status != "waiting" || jobs.job.OffsetID != 2 || jobs.commits != 1 {
+		t.Fatalf("adapter failure advanced page: calls=%d job=%+v", calls, jobs.job)
+	}
+}
+
 func TestHistoryGateHonorsFloodCooldownWithoutClient(t *testing.T) {
 	c := &Collector{historyNotBefore: time.Now().Add(time.Minute)}
 	_, err := c.getHistory(context.Background(), &tg.MessagesGetHistoryRequest{})
 	if delay, ok := tgerr.AsFloodWait(err); !ok || delay < 59*time.Second {
 		t.Fatalf("account flood gate ignored: %v", err)
+	}
+}
+
+func TestCrawlSourceLookupFailurePreservesCursor(t *testing.T) {
+	r, jobs := crawlTestRunner()
+	r.source = func(context.Context, uuid.UUID) (*domain.TelegramSource, error) {
+		return nil, errors.New("registry connection reset")
+	}
+	if err := r.runOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if jobs.job.Status != "waiting" || jobs.job.OffsetID != 0 || jobs.commits != 0 {
+		t.Fatalf("registry failure advanced state: %+v", jobs.job)
+	}
+}
+
+func TestLinkedDiscussionRevokedAccessFailsWithoutCursorAdvance(t *testing.T) {
+	r, jobs := crawlTestRunner()
+	linked := int64(-1000000000222)
+	r.source = func(context.Context, uuid.UUID) (*domain.TelegramSource, error) {
+		return &domain.TelegramSource{LinkedDiscussionPeerID: &linked, LinkedDiscussionAccessHash: 333}, nil
+	}
+	r.fetch = func(context.Context, *domain.TelegramSource, int) (crawlHistoryPage, error) {
+		return crawlHistoryPage{}, nil
+	}
+	r.fetchLinked = func(context.Context, *domain.TelegramSource, int) (crawlHistoryPage, error) {
+		return crawlHistoryPage{}, tgerr.New(400, "CHANNEL_PRIVATE")
+	}
+	if err := r.runOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if jobs.job.Status != "failed" || jobs.job.OffsetID != 0 || jobs.job.LinkedOffsetID != 0 || jobs.commits != 0 {
+		t.Fatalf("revoked linked access advanced state: %+v", jobs.job)
 	}
 }

@@ -2,6 +2,7 @@ package postgres_test
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -76,8 +77,12 @@ func TestCovMigrateFreshAndIdempotent(t *testing.T) {
 	if err := db.Pool.QueryRow(context.Background(), "SELECT COUNT(*) FROM schema_migrations").Scan(&n); err != nil {
 		t.Fatalf("count migrations: %v", err)
 	}
-	if n != 9 {
-		t.Fatalf("expected 8 applied migrations, got %d", n)
+	migrations, err := filepath.Glob("migrations/*.sql")
+	if err != nil {
+		t.Fatalf("list migrations: %v", err)
+	}
+	if n != len(migrations) {
+		t.Fatalf("expected %d applied migrations, got %d", len(migrations), n)
 	}
 	// Re-run must be a no-op that succeeds.
 	if err := db.Migrate(context.Background()); err != nil {
@@ -86,8 +91,8 @@ func TestCovMigrateFreshAndIdempotent(t *testing.T) {
 	if err := db.Pool.QueryRow(context.Background(), "SELECT COUNT(*) FROM schema_migrations").Scan(&n); err != nil {
 		t.Fatalf("recount migrations: %v", err)
 	}
-	if n != 9 {
-		t.Fatalf("re-run changed applied migration count to %d, want 9", n)
+	if n != len(migrations) {
+		t.Fatalf("re-run changed applied migration count to %d, want %d", n, len(migrations))
 	}
 	var hasOffers bool
 	if err := db.Pool.QueryRow(context.Background(), "SELECT to_regclass('offers') IS NOT NULL").Scan(&hasOffers); err != nil {

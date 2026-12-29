@@ -55,6 +55,9 @@ func TestResolveSourceClassification(t *testing.T) {
 	if resChannel.LinkedDiscussionPeerID == nil {
 		t.Errorf("Expected LinkedDiscussionPeerID to be populated")
 	}
+	if resChannel.LinkedDiscussionAccessHash == 0 {
+		t.Errorf("Expected LinkedDiscussionAccessHash to be populated")
+	}
 	if resChannel.Capabilities.SenderMetadataAvailable {
 		t.Errorf("Broadcast channel must NOT have sender metadata available")
 	}

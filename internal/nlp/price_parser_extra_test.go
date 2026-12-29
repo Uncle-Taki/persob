@@ -322,6 +322,27 @@ func TestParsePricesOverlappingAndMultiple(t *testing.T) {
 	}
 }
 
+// Unformatted digits are prices only when an explicit currency token follows.
+// A single-letter marker inside an ordinary word must not manufacture a price.
+func TestParsePricesPlainDigitsRequireCurrency(t *testing.T) {
+	prices := ParsePrices("بودجه ۹۸۰۰۰۰۰۰ تومان و سقف ۱۰۰ تومان")
+	if len(prices) != 2 {
+		t.Fatalf("plain price count = %d, want 2: %+v", len(prices), prices)
+	}
+	if prices[0].Amount != 98_000_000 || prices[0].Currency != domain.CurrencyToman || prices[0].Confidence != 0.90 {
+		t.Fatalf("plain toman price = %+v", prices[0])
+	}
+	if prices[1].Amount != 100 || prices[1].Currency != domain.CurrencyToman {
+		t.Fatalf("second plain price = %+v", prices[1])
+	}
+	if prices := ParsePrices("آیفون ۱۵ پرو ۲۵۶ گیگ تمیز"); len(prices) != 0 {
+		t.Fatalf("word prefix produced a price: %+v", prices)
+	}
+	if prices := ParsePrices("۰۹۱۲۳۴۵۶۷۸۹"); len(prices) != 0 {
+		t.Fatalf("unlabelled phone number produced a price: %+v", prices)
+	}
+}
+
 // deduplicatePrices: empty, single and multi-element paths.
 func TestDeduplicatePrices(t *testing.T) {
 	if got := deduplicatePrices(nil); got != nil {

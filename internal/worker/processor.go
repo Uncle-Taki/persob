@@ -21,8 +21,20 @@ import (
 	"github.com/perso/perso-mind/internal/storage/postgres"
 )
 
+type workspaceSourceGate interface {
+	AllowWorkspaceExternalProcessing(context.Context, int64) (bool, error)
+	SourceForPeer(context.Context, int64) (*uuid.UUID, error)
+	ReserveLLMRequest(context.Context, int) (bool, error)
+}
+
+type sourcePermissionGate interface {
+	Allows(context.Context, uuid.UUID, string) (bool, error)
+	Retention(context.Context, uuid.UUID, string) (int, error)
+}
+
 type MessageProcessor struct {
-	sourceRepo *postgres.TelegramSourceRepo
+	sourceRepo           workspaceSourceGate
+	sourcePermissionRepo sourcePermissionGate
 
 	cfg                *config.Config
 	messagesRepo       *mongodb.MessagesRepo
@@ -101,7 +113,7 @@ func (p *MessageProcessor) ProcessStreamMessage(ctx context.Context, msgID strin
 		if msg.EditedDate != nil {
 			revision = *msg.EditedDate
 		}
-		if err := p.offerRepo.RetireMissing(ctx, fmt.Sprintf("%d_%d", msg.TelegramChatID, msg.TelegramMessageID), revision, []string{}); err != nil {
+		if err := p.offerRepo.RetireMissingReason(ctx, fmt.Sprintf("%d_%d", msg.TelegramChatID, msg.TelegramMessageID), revision, []string{}, "listing_deleted"); err != nil {
 			return err
 		}
 		return p.messagesRepo.UpdateRevisionProcessingStatus(ctx, msg, domain.ProcessingStatusProcessed)
@@ -111,19 +123,9 @@ func (p *MessageProcessor) ProcessStreamMessage(ctx context.Context, msgID strin
 	extracted := p.extractor.ExtractFromMessage(msg)
 
 	// 3. Optional LLM enrichment if enabled & permitted
-	allowed := false
-	if p.cfg.LLMEnabled && p.sourceRepo != nil && len([]rune(msg.MessageText)) <= 6000 {
-		var permissionErr error
-		allowed, permissionErr = p.sourceRepo.AllowWorkspaceExternalProcessing(ctx, msg.TelegramChatID)
-		if permissionErr != nil {
-			return permissionErr
-		}
-		if allowed {
-			allowed, permissionErr = p.sourceRepo.ReserveLLMRequest(ctx, 30)
-			if permissionErr != nil {
-				return permissionErr
-			}
-		}
+	allowed, err := p.externalProcessingAllowed(ctx, msg)
+	if err != nil {
+		return err
 	}
 	if allowed && p.llmProvider != nil {
 		slog.Debug("invoking llm extraction provider for message", "chat_id", msg.TelegramChatID, "msg_id", msg.TelegramMessageID)
@@ -194,7 +196,7 @@ func (p *MessageProcessor) ProcessStreamMessage(ctx context.Context, msgID strin
 		if msg.EditedDate != nil {
 			revision = *msg.EditedDate
 		}
-		if err := p.offerRepo.RetireMissing(ctx, fmt.Sprintf("%d_%d", msg.TelegramChatID, msg.TelegramMessageID), revision, []string{}); err != nil {
+		if err := p.offerRepo.RetireMissingReason(ctx, fmt.Sprintf("%d_%d", msg.TelegramChatID, msg.TelegramMessageID), revision, []string{}, "listing_not_offered"); err != nil {
 			return err
 		}
 	}
@@ -239,7 +241,6 @@ func (p *MessageProcessor) handleSellerAdvertisement(
 
 	// 2. Process every extracted product (Multi-product support)
 	items := extraction.ListingItems(msg, ext)
-	keys := []string{}
 	revision := msg.MessageDate
 	if msg.EditedDate != nil {
 		revision = *msg.EditedDate
@@ -255,9 +256,38 @@ func (p *MessageProcessor) handleSellerAdvertisement(
 			return fmt.Errorf("resolve shared source: %w", err)
 		}
 	}
+	// Contactability and contact authority are properties of this seller/source,
+	// not of a single item. Check them once before any draft intent is built.
+	canDraft := !isOptedOut && msg.SenderID != 0
+	if canDraft && msg.SenderType != "" && msg.SenderType != "user" {
+		canDraft = false
+	}
+	if canDraft && p.sellerProfileRepo != nil {
+		contactable, checkErr := p.sellerProfileRepo.ContactablePeer(ctx, p.cfg.TelegramAccountID, msg.SenderID)
+		if checkErr != nil {
+			return fmt.Errorf("check peer contactability: %w", checkErr)
+		}
+		canDraft = contactable
+	}
+	if canDraft && p.sourcePermissionRepo != nil && sourceID != nil {
+		contactAllowed, checkErr := p.sourcePermissionRepo.Allows(ctx, *sourceID, "contact")
+		if checkErr != nil {
+			return fmt.Errorf("check source contact permission: %w", checkErr)
+		}
+		canDraft = contactAllowed
+	}
+	draftFields := p.cfg.ConversationFields
+	if len(draftFields) == 0 {
+		draftFields = []domain.MissingField{domain.FieldPrice, domain.FieldCity, domain.FieldTehranArea}
+	}
+	revisionInput := &postgres.ListingRevision{
+		SourceMessageID: sourceMsgID,
+		RevisionAt:      revision,
+		RawRevisionKey:  domain.RevisionKey(msg),
+	}
+	productIDs := map[uuid.UUID]bool{}
 	for _, item := range items {
 		extProd := item.Product
-		keys = append(keys, item.Key)
 		// Match against catalog products
 		matchRes, err := p.matcher.MatchSellerProduct(ctx, &extProd)
 		if err != nil {
@@ -274,9 +304,10 @@ func (p *MessageProcessor) handleSellerAdvertisement(
 			)
 		}
 
-		// Determine price for this item
+		// Determine price for this item. A listing without a stated price keeps
+		// an unknown currency instead of manufacturing a Toman amount.
 		var priceAmount *int64
-		priceCurrency := domain.CurrencyToman
+		priceCurrency := domain.CurrencyUnknown
 		var priceRaw string
 		var priceConfidence float64
 
@@ -320,75 +351,61 @@ func (p *MessageProcessor) handleSellerAdvertisement(
 			value := matchRes.VariantMatched
 			offer.VariantMatch = &value
 		}
-		// Upsert offer into PostgreSQL
-		if err := p.offerRepo.Create(ctx, offer); err != nil {
-			return fmt.Errorf("persist seller offer: %w", err)
-		}
+		revisionInput.Items = append(revisionInput.Items, offer)
 
-		if !offer.Applied {
-			continue
-		}
-		slog.Info("persisted seller offer to postgresql", "offer_id", offer.ID, "source_id", sourceMsgID, "product", extProd.Name)
-
-		// 3. Match against buyer interests and store offer_match_results
-		if productID != nil && sourceID != nil && p.matchResultRepo != nil && p.interestRepo != nil {
-			interests, err := p.interestRepo.FindAssignedInterestsByProductID(ctx, *productID, *sourceID)
+		// 3. Match against buyer interests. One interest snapshot serves
+		// matches and drafts, and one policy assessment per interest keeps both
+		// decisions identical. Matches and draft intents are not written here:
+		// ApplyListingRevision commits them with the items they describe.
+		var assignedInterests []domain.Interest
+		assessments := make(map[uuid.UUID]policy.Assessment)
+		if productID != nil && sourceID != nil && p.interestRepo != nil {
+			assignedInterests, err = p.interestRepo.FindAssignedInterestsByProductID(ctx, *productID, *sourceID)
 			if err != nil {
 				return fmt.Errorf("load purchase interests: %w", err)
 			}
-			{
-				for _, interest := range interests {
-					if !policy.InterestMatchesOffer(interest, offer) {
-						continue
-					}
-					if !policy.InterestMatchesOffer(interest, offer) {
-						continue
-					}
-					score := 85.0
-					if offer.Condition == domain.ConditionNew || offer.Condition == domain.ConditionLikeNew {
-						score += 10.0
-					}
-					if offer.PriceAmount != nil && *offer.PriceAmount > 0 {
-						score += 5.0
-					}
-
-					matchResult := &domain.OfferMatchResult{
-						ID:               uuid.New(),
-						OfferID:          offer.ID,
-						InterestID:       &interest.ID,
-						UserID:           interest.UserID,
-						ProductID:        *productID,
-						MatchScore:       score,
-						MatchExplanation: fmt.Sprintf("Matched %s (%s) against user interest", extProd.Name, extProd.Condition),
-						MatchedAttributes: map[string]interface{}{
-							"brand":     offer.Brand,
-							"model":     offer.Model,
-							"condition": string(offer.Condition),
-						},
-						UnmatchedAttributes: map[string]interface{}{},
-						CreatedAt:           time.Now().UTC(),
-					}
-					if err := p.matchResultRepo.Create(ctx, matchResult); err != nil {
-						return fmt.Errorf("persist offer match: %w", err)
-					}
+		}
+		if productID != nil {
+			productIDs[*productID] = true
+		}
+		if p.matchResultRepo != nil && productID != nil {
+			for _, interest := range assignedInterests {
+				assessment := policy.EvaluateInterest(interest, offer)
+				assessments[interest.ID] = assessment
+				score := 85.0
+				if offer.Condition == domain.ConditionNew || offer.Condition == domain.ConditionLikeNew {
+					score += 10.0
 				}
+				if offer.PriceAmount != nil && *offer.PriceAmount > 0 {
+					score += 5.0
+				}
+				revisionInput.Matches = append(revisionInput.Matches, &domain.OfferMatchResult{
+					ID:               uuid.New(),
+					OfferID:          offer.ID,
+					InterestID:       &interest.ID,
+					UserID:           interest.UserID,
+					ProductID:        *productID,
+					MatchScore:       score,
+					MatchExplanation: fmt.Sprintf("Matched %s (%s): %s", extProd.Name, extProd.Condition, assessment.Reason),
+					Decision:         string(assessment.Decision),
+					DecisionReason:   assessment.Reason,
+					MatchedAttributes: map[string]interface{}{
+						"brand":     offer.Brand,
+						"model":     offer.Model,
+						"condition": string(offer.Condition),
+					},
+					UnmatchedAttributes: map[string]interface{}{},
+					CreatedAt:           time.Now().UTC(),
+				})
 			}
 		}
 
-		// 5. Create one supervised draft for every currently assigned buyer
-		// whose enabled buying interest matches this offer. Never attribute a
-		// shared listing to the operator account as a substitute for the buyer.
-		if !isOptedOut && productID != nil && sourceID != nil && p.interestRepo != nil && p.convManager != nil && msg.SenderID != 0 {
-			assignedInterests, err := p.interestRepo.FindAssignedInterestsByProductID(ctx, *productID, *sourceID)
-			if err != nil {
-				return fmt.Errorf("load assigned interests for supervised intake: %w", err)
-			}
+		// 4. Build one supervised draft intent for every currently assigned
+		// buyer whose enabled buying interest is eligible for this offer. The
+		// transaction writes the intent atomically with the listing revision.
+		if canDraft && productID != nil && sourceID != nil && p.interestRepo != nil && p.convManager != nil {
 			var missingFields []domain.MissingField
-			fields := p.cfg.ConversationFields
-			if len(fields) == 0 {
-				fields = []domain.MissingField{domain.FieldPrice, domain.FieldCity, domain.FieldTehranArea}
-			}
-			for _, field := range fields {
+			for _, field := range draftFields {
 				missing := false
 				switch field {
 				case domain.FieldPrice:
@@ -412,32 +429,91 @@ func (p *MessageProcessor) handleSellerAdvertisement(
 					missingFields = append(missingFields, field)
 				}
 			}
-			if len(missingFields) > 0 {
+			if len(missingFields) > 0 || hasUnknownPriceInterest(assessments) {
 				for _, interest := range assignedInterests {
-					if !policy.InterestMatchesOffer(interest, offer) || interest.UserID == uuid.Nil {
+					assessment := assessments[interest.ID]
+					purpose, fields := draftPurpose(assessment, missingFields)
+					if purpose == "" || interest.UserID == uuid.Nil {
 						continue
 					}
-					if _, err := p.convManager.InitConversation(ctx, intakeOffer(offer, &interest.UserID), missingFields); err != nil {
-						return fmt.Errorf("initialize buyer-scoped conversation for %s: %w", interest.UserID, err)
+					intent, draftErr := p.convManager.DraftIntent(ctx, intakeOffer(offer, &interest.UserID), fields, purpose)
+					if draftErr != nil {
+						return fmt.Errorf("initialize buyer-scoped conversation for %s: %w", interest.UserID, draftErr)
+					}
+					if intent != nil {
+						revisionInput.Drafts = append(revisionInput.Drafts, intent)
 					}
 				}
 			}
 		}
+	}
 
-		// 6. Recalculate price statistics for product if matched
-		if productID != nil && p.analyticsEngine != nil {
+	result, err := p.offerRepo.ApplyListingRevision(ctx, revisionInput)
+	if err != nil {
+		return fmt.Errorf("persist listing revision: %w", err)
+	}
+	if !result.Applied {
+		slog.Info("listing revision was not applied",
+			"source_id", sourceMsgID, "replay", result.Replay, "stale", result.Stale,
+			"ambiguous", result.Ambiguous, "items", len(revisionInput.Items))
+		return nil
+	}
+	slog.Info("persisted listing revision", "source_id", sourceMsgID, "items", len(revisionInput.Items),
+		"matches", len(revisionInput.Matches), "drafts", len(revisionInput.Drafts))
+	if p.analyticsEngine != nil {
+		for pID := range productIDs {
 			go func(pID uuid.UUID) {
 				calcCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
 				_, _ = p.analyticsEngine.CalculateProductStatistics(calcCtx, pID)
-			}(*productID)
+			}(pID)
 		}
 	}
+	return nil
+}
 
-	return p.offerRepo.RetireMissing(ctx, sourceMsgID, revision, keys)
+// externalProcessingAllowed is fail-closed. It requires the legacy workspace
+// switch, exact provenance, and a live source-purpose grant before any content
+// leaves the process. A missing or unknown source is denied.
+func (p *MessageProcessor) externalProcessingAllowed(ctx context.Context, msg *domain.TelegramMessage) (bool, error) {
+	if !p.cfg.LLMEnabled || p.sourceRepo == nil || len([]rune(msg.MessageText)) > 6000 {
+		return false, nil
+	}
+	allowed, err := p.sourceRepo.AllowWorkspaceExternalProcessing(ctx, msg.TelegramChatID)
+	if err != nil || !allowed {
+		return false, err
+	}
+	if p.sourcePermissionRepo == nil {
+		return false, nil
+	}
+	sourceID, err := p.sourceRepo.SourceForPeer(ctx, msg.TelegramChatID)
+	if err != nil || sourceID == nil {
+		return false, err
+	}
+	allowed, err = p.sourcePermissionRepo.Allows(ctx, *sourceID, "external_processing")
+	if err != nil || !allowed {
+		return false, err
+	}
+	// The approved source retention must actually be enforced for the derived
+	// records this processing creates. Zero (keep forever) or a longer global
+	// window than the approval allows is a denial, not a warning.
+	approvedDays, err := p.sourcePermissionRepo.Retention(ctx, *sourceID, "external_processing")
+	if err != nil || approvedDays <= 0 {
+		return false, err
+	}
+	if p.cfg.RetentionDays <= 0 || p.cfg.RetentionDays > approvedDays {
+		slog.Warn("external processing denied: configured retention exceeds source approval",
+			"configured_days", p.cfg.RetentionDays, "approved_days", approvedDays)
+		return false, nil
+	}
+	return p.sourceRepo.ReserveLLMRequest(ctx, 30)
 }
 
 func (p *MessageProcessor) SetSourceRepo(r *postgres.TelegramSourceRepo) { p.sourceRepo = r }
+
+func (p *MessageProcessor) SetSourcePermissionRepo(r *postgres.SourcePermissionRepo) {
+	p.sourcePermissionRepo = r
+}
 
 // A shared listing has no buyer owner. The existing supervised operator intake
 // creates an explicitly attributed request; buyer fan-out belongs to step 3B/7.
@@ -445,4 +521,30 @@ func intakeOffer(offer *domain.Offer, owner *uuid.UUID) *domain.Offer {
 	copy := *offer
 	copy.OwnerID = owner
 	return &copy
+}
+
+func hasUnknownPriceInterest(assessments map[uuid.UUID]policy.Assessment) bool {
+	for _, assessment := range assessments {
+		if assessment.IsPriceUnknown() {
+			return true
+		}
+	}
+	return false
+}
+
+// draftPurpose converts the single policy assessment into the supervised
+// question the buyer is allowed to approve. Match results and drafts consume
+// the same assessment, so an excluded interest never gets a clarification
+// draft merely because the listing price is missing.
+func draftPurpose(assessment policy.Assessment, missing []domain.MissingField) (string, []domain.MissingField) {
+	switch {
+	case policy.AuthorizesPurpose(domain.PurposeListingIntake, assessment) && len(missing) > 0:
+		return domain.PurposeListingIntake, missing
+	case policy.AuthorizesPurpose(domain.PurposePriceClarification, assessment):
+		return domain.PurposePriceClarification, []domain.MissingField{domain.FieldPrice}
+	case assessment.IsAvailabilityUnknown():
+		return domain.PurposeAvailabilityCheck, []domain.MissingField{domain.FieldAvailability}
+	default:
+		return "", nil
+	}
 }

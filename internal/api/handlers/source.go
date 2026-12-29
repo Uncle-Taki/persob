@@ -91,8 +91,9 @@ func (h *TelegramSourceHandler) Create(w http.ResponseWriter, r *http.Request) {
 		Username: resolved.Username, Title: resolved.Title,
 		SourceType: resolved.DetectedType, DetectedType: resolved.DetectedType,
 		AccessType: resolved.AccessType, ExpectedType: req.ExpectedType,
-		LinkedDiscussionPeerID: resolved.LinkedDiscussionPeerID, Capabilities: resolved.Capabilities,
-		IsActive: true, IngestionStatus: domain.IngestionStatusActive,
+		LinkedDiscussionPeerID: resolved.LinkedDiscussionPeerID, LinkedDiscussionAccessHash: resolved.LinkedDiscussionAccessHash,
+		Capabilities: resolved.Capabilities,
+		IsActive:     true, IngestionStatus: domain.IngestionStatusActive,
 	}
 	if err := h.sourceRepo.Create(r.Context(), source); err != nil {
 		httputil.RespondError(w, http.StatusInternalServerError, "Failed to create Telegram source")

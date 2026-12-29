@@ -170,7 +170,7 @@ func (p *GeminiProvider) GenerateConversationQuestion(
 
 	rawText, _, err := p.callWithRetry(ctx, reqBody)
 	if err != nil {
-		slog.Warn("gemini question generation failed, using fallback", "error", err)
+		slog.Warn("gemini question generation failed, using fallback")
 		return fallbackQuestion(targetField, productName), nil
 	}
 
@@ -251,7 +251,7 @@ func (p *GeminiProvider) callWithRetry(ctx context.Context, req geminiRequest) (
 		}
 
 		if geminiResp.Error != nil {
-			return "", TokenUsage{}, fmt.Errorf("gemini error (%d): %s", geminiResp.Error.Code, geminiResp.Error.Message)
+			return "", TokenUsage{}, fmt.Errorf("gemini provider error (%d)", geminiResp.Error.Code)
 		}
 
 		if len(geminiResp.Candidates) == 0 || len(geminiResp.Candidates[0].Content.Parts) == 0 {

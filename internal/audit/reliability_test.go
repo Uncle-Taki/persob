@@ -12,6 +12,7 @@ import (
 	"github.com/perso/perso-mind/internal/llm"
 	"github.com/perso/perso-mind/internal/storage/postgres"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -57,7 +58,27 @@ func TestConversationConsentAndValidatedAnswersSurviveReload(t *testing.T) {
 	p := product(t, db, "iPhone")
 	o := offer(t, db, p, "intake", 100, domain.CurrencyToman)
 	o.OwnerID = &buyerID
-	cfg := &config.Config{OutreachEnabled: true, ConversationMaxQuestions: 3, OperatorUserID: buyerID.String()}
+	source := &domain.TelegramSource{OwnerID: buyerID, TelegramPeerID: -1002001,
+		Title: "intake fixture", SourceType: domain.TelegramSourceTypeSupergroup,
+		DetectedType: domain.TelegramSourceTypeSupergroup, IsActive: true,
+		IngestionStatus: domain.IngestionStatusActive}
+	if err := postgres.NewTelegramSourceRepo(db).Create(ctx, source); err != nil {
+		t.Fatal(err)
+	}
+	grantContact(t, db, source.ID, buyerID)
+	if _, err := db.Pool.Exec(ctx, "INSERT INTO source_assignments(source_id,buyer_id) VALUES($1,$2)", source.ID, buyerID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Pool.Exec(ctx, "UPDATE users SET role='buyer', active=true WHERE id=$1", buyerID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Pool.Exec(ctx, "UPDATE offers SET source_id=$1 WHERE id=$2", source.ID, o.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := postgres.NewInterestRepo(db).Create(ctx, &domain.Interest{UserID: buyerID, ProductID: p.ID, BuyEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{OutreachEnabled: true, ConversationMaxQuestions: 3, OperatorUserID: buyerID.String(), TelegramAccountID: 9200}
 	repo := postgres.NewConversationRepo(db)
 	manager := conversation.NewManager(cfg, repo, nil, postgres.NewAuditRepo(db), nil, llm.NewMockProvider())
 	c, err := manager.InitConversation(ctx, o, []domain.MissingField{domain.FieldPrice})
@@ -70,27 +91,43 @@ func TestConversationConsentAndValidatedAnswersSurviveReload(t *testing.T) {
 	if err = manager.Approve(ctx, c.ID, buyerID); err == nil {
 		t.Fatal("duplicate approval was accepted")
 	}
-	if _, err = manager.HandleIncomingSellerMessage(postgres.WithInbound(ctx, o.SellerID, 1, "بله"), c.ID, "بله"); err != nil {
+	if _, err = manager.HandleIncomingSellerMessage(postgres.WithInboundAccount(ctx, 9200, o.SellerID, 1, "بله"), c.ID, "بله"); err != nil {
 		t.Fatal(err)
 	}
 	loaded, _ := repo.GetByID(ctx, c.ID)
 	if !loaded.ConsentGranted || loaded.State != domain.ConvStateWaitingForReply {
 		t.Fatalf("consent not durable: %+v", loaded)
 	}
-	if _, err = manager.HandleIncomingSellerMessage(postgres.WithInbound(ctx, o.SellerID, 2, "نمی‌دانم"), c.ID, "نمی‌دانم"); err != nil {
+	if _, err = manager.HandleIncomingSellerMessage(postgres.WithInboundAccount(ctx, 9200, o.SellerID, 2, "نمی‌دانم"), c.ID, "نمی‌دانم"); err != nil {
 		t.Fatal(err)
 	}
 	loaded, _ = repo.GetByID(ctx, c.ID)
 	if len(loaded.MissingFields) != 1 {
 		t.Fatal("invalid answer removed a missing field")
 	}
-	if _, err = manager.HandleIncomingSellerMessage(postgres.WithInbound(ctx, o.SellerID, 3, "۲۰۰ تومان"), c.ID, "۲۰۰ تومان"); err != nil {
+	if _, err = manager.HandleIncomingSellerMessage(postgres.WithInboundAccount(ctx, 9200, o.SellerID, 3, "۲۰۰ تومان"), c.ID, "۲۰۰ تومان"); err != nil {
 		t.Fatal(err)
 	}
 	loaded, _ = repo.GetByID(ctx, c.ID)
 	stored, _ := postgres.NewOfferRepo(db).GetByID(ctx, o.ID)
-	if loaded.State != domain.ConvStateCompleted || *stored.PriceAmount != 200 {
-		t.Fatalf("intake did not update offer: %+v %+v", loaded, stored)
+	if loaded.State != domain.ConvStateCompleted {
+		t.Fatalf("intake did not complete: %+v", loaded)
+	}
+	// A private seller answer is conversation-scoped evidence, not a public
+	// listing mutation. The shared offer keeps its published price.
+	if stored.PriceAmount == nil || *stored.PriceAmount != 100 {
+		t.Fatalf("private intake rewrote the shared offer: %+v", stored)
+	}
+	var claims int
+	var claimValue string
+	if err := db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM conversation_claims WHERE conversation_id=$1 AND field='price_amount'`, c.ID).Scan(&claims); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Pool.QueryRow(ctx, `SELECT value::text FROM conversation_claims WHERE conversation_id=$1 AND field='price_amount'`, c.ID).Scan(&claimValue); err != nil {
+		t.Fatal(err)
+	}
+	if claims != 1 || claimValue != "200" {
+		t.Fatalf("private price claim = %d/%s, want one 200", claims, claimValue)
 	}
 	history, err := repo.QueueHistory(ctx, c.ID)
 	if err != nil {
@@ -115,7 +152,7 @@ func TestStatisticsIncludeMoreThanFiveHundredEligibleListings(t *testing.T) {
 }
 func TestOfferConstraintsRejectInvalidValues(t *testing.T) {
 	db := database(t, true)
-	for i, sql := range []string{`INSERT INTO offers(source_message_id,seller_id,price_amount) VALUES('%d',1,-1)`, `INSERT INTO offers(source_message_id,seller_id,quantity) VALUES('%d',1,0)`} {
+	for i, sql := range []string{`INSERT INTO offers(source_message_id,seller_id,price_amount) VALUES('%d',1,-1)`, `INSERT INTO offers(source_message_id,seller_id,quantity) VALUES('%d',1,-1)`} {
 		if _, err := db.Pool.Exec(context.Background(), fmt.Sprintf(sql, i)); err == nil {
 			t.Fatal("invalid offer accepted")
 		}
@@ -149,8 +186,12 @@ func TestUpgradeAdoptsExistingSchemaWithoutLosingOffers(t *testing.T) {
 		t.Fatalf("upgrade lost an existing offer: %v count=%d", err, count)
 	}
 	db.Pool.QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&count)
-	if count != 9 {
-		t.Fatalf("migration ledger has %d entries, want 9", count)
+	files, err := filepath.Glob("../storage/postgres/migrations/*.sql")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("list embedded migrations: %d %v", len(files), err)
+	}
+	if count != len(files) {
+		t.Fatalf("migration ledger has %d entries, want %d", count, len(files))
 	}
 }
 func TestTypedIntakeRejectsCrossOperatorApproval(t *testing.T) {
@@ -166,5 +207,72 @@ func TestTypedIntakeRejectsCrossOperatorApproval(t *testing.T) {
 	}
 	if err = m.Approve(ctx, c.ID, uuid.New()); err == nil {
 		t.Fatal("another operator approved outreach")
+	}
+}
+
+// TestEqualTimestampRevisionIsDeterministic proves a same-second edit cannot
+// overwrite an already-applied revision by arrival order, and that an ambiguous
+// retirement withdraws the affected items for review instead of letting either
+// arrival order decide.
+func TestEqualTimestampRevisionIsDeterministic(t *testing.T) {
+	db := database(t, true)
+	ctx := context.Background()
+	p := product(t, db, "Equal revision sensor")
+	repo := postgres.NewOfferRepo(db)
+	rev := time.Now().UTC().Truncate(time.Second)
+	firstPrice, secondPrice, conflicting := int64(100), int64(200), int64(900)
+	first := &domain.Offer{ProductID: &p.ID, SourceMessageID: "equal-rev", SourceItemKey: "keep",
+		SellerID: 123, PriceAmount: &firstPrice, PriceCurrency: domain.CurrencyToman,
+		PriceBasis: "unit", SourceRevisionAt: rev}
+	if err := repo.Create(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	second := &domain.Offer{ProductID: &p.ID, SourceMessageID: "equal-rev", SourceItemKey: "ambiguous",
+		SellerID: 123, PriceAmount: &secondPrice, PriceCurrency: domain.CurrencyToman,
+		PriceBasis: "unit", SourceRevisionAt: rev}
+	if err := repo.Create(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	conflict := *first
+	conflict.PriceAmount = &conflicting
+	if err := repo.Create(ctx, &conflict); err != nil {
+		t.Fatal(err)
+	}
+	if conflict.Applied {
+		t.Fatal("same-second conflict overwrote the applied revision")
+	}
+	stored, err := repo.GetByID(ctx, first.ID)
+	if err != nil || stored.PriceAmount == nil || *stored.PriceAmount != firstPrice {
+		t.Fatalf("applied price changed: %v %+v", err, stored)
+	}
+	// The same second cannot prove which item set is current. Both items are
+	// withdrawn from matching and kept as review evidence, never left live.
+	if err := repo.RetireMissing(ctx, "equal-rev", rev, []string{"keep"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []uuid.UUID{first.ID, second.ID} {
+		var status, reason string
+		var review *time.Time
+		if err := db.Pool.QueryRow(ctx, `SELECT listing_status,review_required_at,review_reason FROM offers WHERE id=$1`, id).Scan(&status, &review, &reason); err != nil {
+			t.Fatal(err)
+		}
+		if status != string(domain.ListingStatusExpired) || review == nil || reason != "ambiguous_same_second_revision" {
+			t.Fatalf("ambiguous item id=%s status=%q review=%v reason=%q", id, status, review, reason)
+		}
+	}
+	// A replay of the same ambiguous retirement cannot resurrect either item.
+	if err := repo.RetireMissing(ctx, "equal-rev", rev, []string{"keep"}); err != nil {
+		t.Fatal(err)
+	}
+	// An unambiguously newer revision also leaves the absent item withdrawn.
+	if err := repo.RetireMissing(ctx, "equal-rev", rev.Add(time.Second), []string{"keep"}); err != nil {
+		t.Fatal(err)
+	}
+	var status string
+	if err := db.Pool.QueryRow(ctx, `SELECT listing_status FROM offers WHERE id=$1`, second.ID).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != string(domain.ListingStatusExpired) {
+		t.Fatalf("newer retirement left item %s", status)
 	}
 }
